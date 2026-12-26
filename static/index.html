@@ -136,6 +136,7 @@
   .ai-note { color: var(--muted); font-size: 12px; margin-top: 6px; display: none; }
   .ai-note.show { display: block; }
 </style>
+<link rel="stylesheet" href="/katex/katex.min.css?v=2">
 </head>
 <body>
   <h1>Math Practice</h1>
@@ -218,7 +219,25 @@
     </table>
   </div>
 
+<script src="/katex/katex.min.js?v=2"></script>
+<script src="/katex/contrib/auto-render.min.js?v=2"></script>
 <script>
+// Render LaTeX ($...$ / $$...$$) inside an element as visual math via KaTeX.
+// XSS-safe: textContent first, then KaTeX renders the text nodes.
+function setMath(el, text) {
+  el.textContent = text;
+  if (typeof renderMathInElement !== 'undefined') {
+    try {
+      renderMathInElement(el, {
+        delimiters: [
+          {left: '$$', right: '$$', display: true},
+          {left: '$', right: '$', display: false}
+        ],
+        throwOnError: false
+      });
+    } catch (e) { /* plain text fallback */ }
+  }
+}
 let current = null;
 let difficulty = 'easy';
 let topic = 'algebra';
@@ -271,9 +290,9 @@ $('hintBtn').addEventListener('click', async () => {
       })
     });
     const data = await res.json();
-    $('hint').textContent = data.hint;
+    setMath($('hint'), data.hint);
   } catch {
-    $('hint').textContent = current.hint || '';
+    setMath($('hint'), current.hint || '');
   } finally { $('hintBtn').disabled = false; }
 });
 
@@ -289,7 +308,7 @@ $('explainBtn').addEventListener('click', async () => {
       body: JSON.stringify({ prompt: current.prompt, correct_answer: current.answer })
     });
     const data = await res.json();
-    $('explanation').textContent = data.explanation;
+    setMath($('explanation'), data.explanation);
   } catch {
     $('explanation').style.display = 'none';
   } finally { $('explainBtn').disabled = false; }
@@ -335,7 +354,7 @@ async function nextQuestion() {
     });
     const data = await res.json();
     current = data.question;
-    $('equation').textContent = current.prompt;
+    setMath($('equation'), current.prompt);
     $('explainBtn').disabled = false;
     if (useLlm) {
       $('aiSource').textContent = data.source;
@@ -387,8 +406,9 @@ function renderStats(stats) {
   tbody.innerHTML = '';
   for (const row of stats.recent) {
     const tr = document.createElement('tr');
-    tr.innerHTML = '<td>' + escapeHtml(row.prompt) + '</td><td>' + row.given +
+    tr.innerHTML = '<td></td><td>' + row.given +
       '</td>' + (row.correct ? '<td class="ok-text">✓</td>' : '<td class="bad-text">✗</td>');
+    setMath(tr.children[0], row.prompt);
     tbody.appendChild(tr);
   }
 }
@@ -436,7 +456,7 @@ async function sendChat() {
       body: JSON.stringify({ prompt })
     });
     const data = await res.json();
-    $('chatAnswer').textContent = data.answer || data.error || 'No answer received.';
+    setMath($('chatAnswer'), data.answer || data.error || 'No answer received.');
     $('chatAnswer').style.display = 'block';
     if (data.source === 'fallback') {
       modelAvailable = false;

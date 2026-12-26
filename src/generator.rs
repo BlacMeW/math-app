@@ -89,7 +89,7 @@ fn generate_easy(rng: &mut impl Rng) -> Question {
         id: rng.gen(),
         topic: Topic::Algebra,
         difficulty: Difficulty::Easy,
-        prompt: format!("{a}x = {c}"),
+        prompt: format!("Solve for x:  $ {a}x = {c} $"),
         answer: x,
         hint: "Divide both sides by the number in front of x.".to_string(),
     }
@@ -105,7 +105,7 @@ fn generate_medium(rng: &mut impl Rng) -> Question {
         id: rng.gen(),
         topic: Topic::Algebra,
         difficulty: Difficulty::Medium,
-        prompt: format!("{a}x + {b} = {c}"),
+        prompt: format!("Solve for x:  $ {a}x + {b} = {c} $"),
         answer: x,
         hint: "Subtract the constant from both sides, then divide.".to_string(),
     }
@@ -127,7 +127,7 @@ fn generate_hard(rng: &mut impl Rng) -> Question {
                 id: rng.gen(),
                 topic: Topic::Algebra,
                 difficulty: Difficulty::Hard,
-                prompt: format!("{a}x - {b} = {d}"),
+                prompt: format!("Solve for x:  $ {a}x - {b} = {d} $"),
                 answer: x,
                 hint: "Add the constant to both sides, then divide.".to_string(),
             }
@@ -143,7 +143,7 @@ fn generate_hard(rng: &mut impl Rng) -> Question {
                 id: rng.gen(),
                 topic: Topic::Algebra,
                 difficulty: Difficulty::Hard,
-                prompt: format!("{a}x + {b} = {c}x + {}", b + diff * x),
+                prompt: format!("Solve for x:  $ {a}x + {b} = {c}x + {} $", b + diff * x),
                 answer: x,
                 hint: "Move the x terms to one side and constants to the other."
                     .to_string(),
@@ -157,7 +157,7 @@ fn generate_hard(rng: &mut impl Rng) -> Question {
                 id: rng.gen(),
                 topic: Topic::Algebra,
                 difficulty: Difficulty::Hard,
-                prompt: format!("{a}(x + {inner}) = {d}"),
+                prompt: format!("Solve for x:  $ {a}(x + {inner}) = {d} $"),
                 answer: x,
                 hint: "Divide both sides by the number outside the parentheses first."
                     .to_string(),

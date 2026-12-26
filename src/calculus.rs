@@ -50,7 +50,7 @@ fn derivative_easy(rng: &mut impl Rng) -> Question {
     let b: i64 = rng.gen_range(-9..=9);
     let sign = if b < 0 { format!("- {}", b.abs()) } else { format!("+ {b}") };
     q(rng, Topic::Derivatives, Difficulty::Easy,
-      format!("d/dx ({a}x {sign})"), a,
+      format!("Evaluate $\\frac{{d}}{{dx}}\\left({a}x {sign}\\right)$"), a,
       "The derivative of a·x is a; the derivative of a constant is 0.")
 }
 
@@ -58,8 +58,8 @@ fn derivative_easy(rng: &mut impl Rng) -> Question {
 fn derivative_medium(rng: &mut impl Rng) -> Question {
     let a = rng.gen_range(2..=9);
     q(rng, Topic::Derivatives, Difficulty::Medium,
-      format!("f(x) = {a}x². Find the coefficient of x in f'(x)."), 2 * a,
-      "Power rule: d/dx (xⁿ) = n·xⁿ⁻¹, so d/dx (x²) = 2x.")
+      format!("If $f(x) = {a}x^2$, find the coefficient of x in $f'(x)$."), 2 * a,
+      r"Power rule: $\frac{d}{dx}(x^n) = n\,x^{n-1}$, so $\frac{d}{dx}(x^2) = 2x$")
 }
 
 /// Hard: f(x) = a·x² + b·x, evaluate f'(k) at a small integer k.
@@ -68,8 +68,8 @@ fn derivative_hard(rng: &mut impl Rng) -> Question {
     let b = rng.gen_range(2..=9);
     let k = rng.gen_range(2..=4);
     q(rng, Topic::Derivatives, Difficulty::Hard,
-      format!("f(x) = {a}x² + {b}x. Find f'({k})."), 2 * a * k + b,
-      "Differentiate term by term: f'(x) = 2a·x + b, then plug in the value.")
+      format!("If $f(x) = {a}x^2 + {b}x$, find $f'({k})$."), 2 * a * k + b,
+      &format!(r"Differentiate term by term: $f'(x) = {}x + {b}$, then plug in the value.", 2 * a))
 }
 
 // ---------------- Limits ----------------
@@ -80,7 +80,7 @@ fn limit_easy(rng: &mut impl Rng) -> Question {
     let a = rng.gen_range(2..=9);
     let b = rng.gen_range(1..=9);
     q(rng, Topic::Limits, Difficulty::Easy,
-      format!("lim (x → {a}) of (x + {b})"), a + b,
+      format!("Evaluate $\\lim{{x \\to {a}}}\\, (x + {b})$"), a + b,
       "The function is continuous — just substitute x = a.")
 }
 
@@ -88,8 +88,8 @@ fn limit_easy(rng: &mut impl Rng) -> Question {
 fn limit_medium(rng: &mut impl Rng) -> Question {
     let a = rng.gen_range(2..=9);
     q(rng, Topic::Limits, Difficulty::Medium,
-      format!("lim (x → {a}) of (x² − {a}²)/(x − {a})"), 2 * a,
-      "Factor: x² − a² = (x − a)(x + a). Cancel (x − a), then substitute.")
+      format!("Evaluate $\\lim{{x \\to {a}}}\\, \\frac{{x^2 - {a}^2}}{{x - {a}}}$"), 2 * a,
+      r"Factor: $x^2 - a^2 = (x - a)(x + a)$. Cancel $(x - a)$, then substitute.")
 }
 
 /// Hard: lim x→a of (x² + b·x − (a² + b·a))/(x − a) = 2a + b.
@@ -98,7 +98,7 @@ fn limit_hard(rng: &mut impl Rng) -> Question {
     let b = rng.gen_range(1..=9);
     let c = a * a + b * a;
     q(rng, Topic::Limits, Difficulty::Hard,
-      format!("lim (x → {a}) of (x² + {b}x − {c})/(x − {a})"), 2 * a + b,
+      format!("Evaluate $\\lim{{x \\to {a}}}\\, \\frac{{x^2 + {b}x - {c}}}{{x - {a}}}$"), 2 * a + b,
       "Factor the numerator so (x − a) cancels, then substitute x = a.")
 }
 
@@ -109,7 +109,7 @@ fn integral_easy(rng: &mut impl Rng) -> Question {
     let a = rng.gen_range(2..=9);
     let b = rng.gen_range(1..=6);
     q(rng, Topic::Integrals, Difficulty::Easy,
-      format!("∫ from 0 to {b} of {a} dx"), a * b,
+      format!("Evaluate $\\int_0^{{{b}}} {a}\\, dx$"), a * b,
       "A constant integrates to a·x — evaluate a·x at both bounds.")
 }
 
@@ -117,8 +117,8 @@ fn integral_easy(rng: &mut impl Rng) -> Question {
 fn integral_medium(rng: &mut impl Rng) -> Question {
     let b = rng.gen_range(1..=5) * 2;
     q(rng, Topic::Integrals, Difficulty::Medium,
-      format!("∫ from 0 to {b} of x dx"), b * b / 2,
-      "∫ x dx = x²/2 — plug in the upper bound and subtract the lower bound.")
+      format!("Evaluate $\\int_0^{{{b}}} x\\, dx$"), b * b / 2,
+      r"$\int x\, dx = \frac{x^2}{2}$ — plug in the upper bound and subtract the lower bound.")
 }
 
 /// Hard: ∫ from 0 to b of (2x + k) dx = b² + k·b.
@@ -126,8 +126,8 @@ fn integral_hard(rng: &mut impl Rng) -> Question {
     let b = rng.gen_range(2..=8);
     let k = rng.gen_range(1..=9);
     q(rng, Topic::Integrals, Difficulty::Hard,
-      format!("∫ from 0 to {b} of (2x + {k}) dx"), b * b + k * b,
-      "Integrate term by term: ∫(2x + k) dx = x² + k·x, then evaluate at the bounds.")
+      format!("Evaluate $\\int_0^{{{b}}} (2x + {k})\\, dx$"), b * b + k * b,
+      r"Integrate term by term: $\int(2x + k)\, dx = x^2 + kx$, then evaluate at the bounds.")
 }
 
 #[cfg(test)]
