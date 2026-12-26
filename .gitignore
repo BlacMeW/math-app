@@ -1,3 +1,4 @@
 target/
 math-app.db
 math-app.db-*
+models/

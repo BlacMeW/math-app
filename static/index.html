@@ -48,7 +48,7 @@
   }
   .feedback { text-align: center; margin-top: 1rem; font-weight: 700; min-height: 1.5rem; font-size: 1.1rem; }
   .feedback.ok { color: var(--ok); } .feedback.bad { color: var(--bad); }
-  .hint { color: var(--muted); text-align: center; margin-top: .5rem; font-size: .9rem; }
+  .hint { color: var(--muted); text-align: center; margin-top: .5rem; font-size: .9rem; white-space: pre-wrap; }
   table { width: 100%; border-collapse: collapse; font-size: .85rem; }
   th, td { padding: .4rem .5rem; text-align: left; border-bottom: 1px solid #334155; }
   th { color: var(--muted); font-weight: 500; }
@@ -58,11 +58,101 @@
   .stat .num { font-size: 1.6rem; font-weight: 800; color: var(--accent); }
   .stat .label { font-size: .75rem; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
   h2 { font-size: 1rem; margin-bottom: .75rem; color: var(--muted); }
+  .explanation {
+    color: var(--text); text-align: left; margin-top: 1rem; font-size: .9rem;
+    background: #0f172a; border: 1px solid #334155; border-radius: 10px;
+    padding: .75rem 1rem; white-space: pre-wrap; display: none;
+  }
+  .ai-row { display: flex; align-items: center; gap: .75rem; font-size: .9rem; color: var(--muted); }
+  .switch { display: flex; align-items: center; gap: .5rem; cursor: pointer; }
+  .switch input { accent-color: var(--accent); width: 1rem; height: 1rem; cursor: pointer; }
+  .source-badge {
+    margin-left: auto; font-size: .7rem; text-transform: uppercase; letter-spacing: .05em;
+    border: 1px solid #334155; border-radius: 999px; padding: .15rem .5rem; color: var(--muted);
+  }
+  .source-badge.llm { color: var(--ok); border-color: var(--ok); }
+  .source-badge.fallback { color: var(--bad); border-color: var(--bad); }
+
+  /* loading / thinking states */
+  .spinner {
+    display: inline-block; width: 1em; height: 1em; vertical-align: -.15em;
+    border: 2px solid rgba(56,189,248,.25); border-top-color: var(--accent);
+    border-radius: 50%; animation: spin .8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .thinking {
+    display: flex; align-items: center; justify-content: center; gap: .5rem;
+    color: var(--accent); font-size: .9rem; margin: .5rem 0 0; min-height: 1.4rem;
+  }
+  .equation.dim { opacity: .35; filter: blur(1px); transition: opacity .2s, filter .2s; }
+  .equation { transition: opacity .2s, filter .2s; }
+
+  /* answer input polish */
+  input[type=number] {
+    transition: border-color .15s, box-shadow .15s;
+  }
+  input[type=number]:focus {
+    outline: none; border-color: var(--accent);
+    box-shadow: 0 0 0 3px rgba(56,189,248,.25);
+  }
+  input[type=number].shake { animation: shake .35s; border-color: var(--bad); }
+  @keyframes shake {
+    0%,100% { transform: translateX(0); }
+    20% { transform: translateX(-6px); } 40% { transform: translateX(6px); }
+    60% { transform: translateX(-4px); } 80% { transform: translateX(4px); }
+  }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+
+  /* chat (Ask AI anything) */
+  textarea#chatInput {
+    width: 100%; padding: .75rem; font-size: 1rem; border-radius: 10px;
+    border: 1px solid #334155; background: #0f172a; color: var(--text);
+    resize: vertical; font-family: inherit; transition: border-color .15s, box-shadow .15s;
+  }
+  textarea#chatInput:focus {
+    outline: none; border-color: var(--accent);
+    box-shadow: 0 0 0 3px rgba(56,189,248,.25);
+  }
+  .chat-answer {
+    color: var(--text); margin-top: .75rem; font-size: .9rem;
+    background: #0f172a; border: 1px solid #334155; border-radius: 10px;
+    padding: .75rem 1rem; white-space: pre-wrap; display: none;
+  }
+
+  .model-banner { display: none; border-radius: 12px; padding: 14px 16px; margin-bottom: 14px;
+    font-size: 14px; line-height: 1.55; border: 1px solid transparent; position: relative; }
+  .model-banner.show { display: block; }
+  .model-banner.warn { background: rgba(248,113,113,.08); border-color: rgba(248,113,113,.45); }
+  .model-banner.ok { background: rgba(74,222,128,.07); border-color: rgba(74,222,128,.35); }
+  .model-banner b { display: block; margin-bottom: 4px; font-size: 14px; }
+  .model-banner.warn b { color: var(--bad); }
+  .model-banner.ok b { color: var(--ok); }
+  .model-banner code { background: rgba(148,163,184,.15); padding: 1px 6px; border-radius: 5px; font-size: 12.5px; }
+  .model-banner a { color: var(--accent); }
+  .model-banner ol { margin: 6px 0 0 18px; padding: 0; }
+  .model-banner .dismiss { position: absolute; top: 8px; right: 10px; background: none; border: none;
+    color: var(--muted); font-size: 16px; cursor: pointer; padding: 2px 6px; }
+  .model-banner .dismiss:hover { color: #e2e8f0; }
+  .ai-note { color: var(--muted); font-size: 12px; margin-top: 6px; display: none; }
+  .ai-note.show { display: block; }
 </style>
 </head>
 <body>
   <h1>Math Practice</h1>
   <p class="subtitle">Algebra and calculus practice with progress tracking</p>
+
+  <div class="model-banner warn" id="modelBanner">
+    <button class="dismiss" id="modelBannerDismiss" title="Dismiss">✕</button>
+    <b>⚠ Nanbeige4.3-3B model not found</b>
+    Offline AI is disabled until you add the model file:
+    <ol>
+      <li>Download the <b>Q4_K_M</b> GGUF (~2.6 GB) from
+        <a href="https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF" target="_blank" rel="noopener">huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF</a></li>
+      <li>Save it as <code>models/nanbeige4.3-3b-q4_k_m.gguf</code> in the app folder<br>
+        (or set <code>NANBEIGE_MODEL_PATH</code> to the file's location)</li>
+      <li>Restart the app (<code>cargo run</code>) and refresh this page</li>
+    </ol>
+  </div>
 
   <div class="card">
     <div class="difficulty" id="topicRow">
@@ -77,13 +167,42 @@
       <button data-d="hard">Hard</button>
     </div>
     <div class="equation" id="equation">Press Check answer to start</div>
-    <input type="number" id="answer" placeholder="Your answer" autocomplete="off">
+    <div class="thinking" id="thinking" style="display:none">
+      <span class="spinner"></span><span id="thinkingText">Loading question…</span>
+    </div>
+    <input type="number" id="answer" placeholder="Type your answer (press Enter)" inputmode="numeric" autocomplete="off">
     <div class="actions">
       <button class="ghost" id="hintBtn">Hint</button>
+      <button class="ghost" id="explainBtn" disabled>Explain</button>
       <button class="primary" id="submitBtn">Check answer</button>
     </div>
     <div class="feedback" id="feedback"></div>
     <div class="hint" id="hint"></div>
+    <div class="explanation" id="explanation"></div>
+  </div>
+
+  <div class="card">
+    <div class="ai-row">
+      <label class="switch">
+        <input type="checkbox" id="aiToggle">
+        <span>AI-generated questions (Nanbeige4.3-3B, offline)</span>
+      </label>
+      <span class="source-badge" id="aiSource"></span>
+    </div>
+    <div class="ai-note" id="aiNote">Model file missing — see setup steps above.</div>
+  </div>
+
+  <div class="card">
+    <h2>Ask AI anything</h2>
+    <textarea id="chatInput" rows="3" maxlength="2000" placeholder="Type any question… (Enter to send, Shift+Enter for newline)"></textarea>
+    <div class="actions">
+      <button class="primary" id="chatSendBtn">Send</button>
+    </div>
+    <div class="thinking" id="chatThinking" style="display:none">
+      <span class="spinner"></span><span>Nanbeige4.3-3B is thinking… (offline)</span>
+    </div>
+    <div class="chat-answer" id="chatAnswer"></div>
+    <div class="hint" id="chatNote"></div>
   </div>
 
   <div class="card">
@@ -125,15 +244,71 @@ document.querySelectorAll('.difficulty button').forEach(btn => {
   });
 });
 
-$('hintBtn').addEventListener('click', () => {
-  $('hint').textContent = current ? current.hint : '';
+let useLlm = false;
+
+$('aiToggle').addEventListener('change', (e) => {
+  useLlm = e.target.checked;
+  if (!useLlm) { $('aiSource').textContent = ''; $('aiSource').className = 'source-badge'; }
+  nextQuestion();
+});
+
+$('hintBtn').addEventListener('click', async () => {
+  if (!current || busy) return;
+  const useAi = useLlm;
+  $('hintBtn').disabled = true;
+  $('hint').innerHTML = useAi
+    ? '<span class="spinner"></span> Nanbeige4.3-3B is thinking… (offline)'
+    : '…';
+  try {
+    const res = await fetch('/api/hint', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        prompt: current.prompt,
+        hint: current.hint,
+        topic: current.topic,
+        difficulty: current.difficulty
+      })
+    });
+    const data = await res.json();
+    $('hint').textContent = data.hint;
+  } catch {
+    $('hint').textContent = current.hint || '';
+  } finally { $('hintBtn').disabled = false; }
+});
+
+$('explainBtn').addEventListener('click', async () => {
+  if (!current || busy) return;
+  $('explainBtn').disabled = true;
+  $('explanation').innerHTML = '<span class="spinner"></span> Nanbeige4.3-3B is thinking… (offline)';
+  $('explanation').style.display = 'block';
+  try {
+    const res = await fetch('/api/explain', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ prompt: current.prompt, correct_answer: current.answer })
+    });
+    const data = await res.json();
+    $('explanation').textContent = data.explanation;
+  } catch {
+    $('explanation').style.display = 'none';
+  } finally { $('explainBtn').disabled = false; }
 });
 
 $('submitBtn').addEventListener('click', () => {
   if (busy) return;
   if (!current) { nextQuestion(); return; }
   const raw = $('answer').value.trim();
-  if (raw === '') { $('feedback').textContent = 'Enter your answer first'; $('feedback').className = 'feedback bad'; return; }
+  if (raw === '') {
+    $('feedback').textContent = 'Enter your answer first';
+    $('feedback').className = 'feedback bad';
+    const inp = $('answer');
+    inp.classList.remove('shake');
+    void inp.offsetWidth; /* restart animation */
+    inp.classList.add('shake');
+    inp.focus();
+    return;
+  }
   submit(parseInt(raw, 10));
 });
 
@@ -143,8 +318,17 @@ async function nextQuestion() {
   busy = true;
   $('feedback').textContent = ''; $('feedback').className = 'feedback';
   $('hint').textContent = ''; $('answer').value = '';
+  $('explanation').textContent = ''; $('explanation').style.display = 'none';
+  $('explainBtn').disabled = true;
+  $('submitBtn').disabled = true;
+  $('thinkingText').textContent = useLlm
+    ? 'Nanbeige4.3-3B is thinking… (offline, may take up to a minute)'
+    : 'Loading question…';
+  $('thinking').style.display = 'flex';
+  $('equation').classList.add('dim');
   try {
-    const res = await fetch('/api/question', {
+    const url = useLlm ? '/api/llm/question' : '/api/question';
+    const res = await fetch(url, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ difficulty, topic })
@@ -152,7 +336,17 @@ async function nextQuestion() {
     const data = await res.json();
     current = data.question;
     $('equation').textContent = current.prompt;
-  } finally { busy = false; }
+    $('explainBtn').disabled = false;
+    if (useLlm) {
+      $('aiSource').textContent = data.source;
+      $('aiSource').className = 'source-badge ' + data.source;
+    }
+  } finally {
+    busy = false;
+    $('thinking').style.display = 'none';
+    $('equation').classList.remove('dim');
+    $('submitBtn').disabled = false;
+  }
 }
 
 async function submit(given) {
@@ -194,7 +388,7 @@ function renderStats(stats) {
   for (const row of stats.recent) {
     const tr = document.createElement('tr');
     tr.innerHTML = '<td>' + escapeHtml(row.prompt) + '</td><td>' + row.given +
-      '</td><td class="' + (row.correct ? 'ok-text">✓' : 'bad-text">✗') + '</td>';
+      '</td>' + (row.correct ? '<td class="ok-text">✓</td>' : '<td class="bad-text">✗</td>');
     tbody.appendChild(tr);
   }
 }
@@ -203,7 +397,69 @@ function escapeHtml(s) {
   return s.replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
+function checkModelStatus() {
+  fetch('/api/llm/status').then(r => r.json()).then(data => {
+    modelAvailable = !!data.available;
+    if (data.available) return;
+    $('modelBanner').classList.add('show');
+    $('aiToggle').disabled = true;
+    $('aiToggle').checked = false;
+    useLlm = false;
+    $('aiNote').classList.add('show');
+    $('chatSendBtn').disabled = true;
+    $('chatInput').disabled = true;
+    $('chatNote').textContent = 'Model file missing — see setup steps above.';
+    nextQuestion();
+  }).catch(() => {});
+}
+
+$('modelBannerDismiss').addEventListener('click', () => {
+  $('modelBanner').classList.remove('show');
+});
+
+let chatBusy = false;
+let modelAvailable = false;
+
+async function sendChat() {
+  if (chatBusy) return;
+  const prompt = $('chatInput').value.trim();
+  if (prompt === '') return;
+  chatBusy = true;
+  $('chatSendBtn').disabled = true;
+  $('chatThinking').style.display = 'flex';
+  $('chatAnswer').style.display = 'none';
+  $('chatNote').textContent = '';
+  try {
+    const res = await fetch('/api/llm/chat', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ prompt })
+    });
+    const data = await res.json();
+    $('chatAnswer').textContent = data.answer || data.error || 'No answer received.';
+    $('chatAnswer').style.display = 'block';
+    if (data.source === 'fallback') {
+      modelAvailable = false;
+      $('chatNote').textContent = 'Offline model unavailable — check the model file (see setup steps above).';
+    }
+  } catch {
+    $('chatAnswer').textContent = 'Network error — try again';
+    $('chatAnswer').style.display = 'block';
+  } finally {
+    chatBusy = false;
+    $('chatThinking').style.display = 'none';
+    $('chatSendBtn').disabled = !modelAvailable;
+    $('chatSendBtn').focus();
+  }
+}
+
+$('chatSendBtn').addEventListener('click', sendChat);
+$('chatInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChat(); }
+});
+
 nextQuestion();
+checkModelStatus();
 fetch('/api/stats').then(r => r.json()).then(renderStats).catch(() => {});
 </script>
 </body>
