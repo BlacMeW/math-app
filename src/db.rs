@@ -30,6 +30,7 @@ pub struct DifficultyStats {
 pub struct AttemptRow {
     pub id: i64,
     pub difficulty: String,
+    pub topic: String,
     pub prompt: String,
     pub answer: i64,
     pub given: i64,
@@ -57,21 +58,36 @@ impl Db {
         )
         .execute(&pool)
         .await?;
+        // Idempotent migration: older databases lack the topic column.
+        // Ignore the duplicate-column error so restarts are safe.
+        if let Err(e) = sqlx::query(
+            "ALTER TABLE attempts ADD COLUMN topic TEXT NOT NULL DEFAULT 'algebra'",
+        )
+        .execute(&pool)
+        .await
+        {
+            let msg = e.to_string();
+            if !msg.contains("duplicate column") {
+                return Err(e);
+            }
+        }
         Ok(Self(pool))
     }
 
     pub async fn record(
         &self,
         d: Difficulty,
+        topic: &str,
         prompt: &str,
         answer: i64,
         given: i64,
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
-            "INSERT INTO attempts (difficulty, prompt, answer, given, correct)
-             VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO attempts (difficulty, topic, prompt, answer, given, correct)
+             VALUES (?, ?, ?, ?, ?, ?)",
         )
         .bind(d_str(d))
+        .bind(topic)
         .bind(prompt)
         .bind(answer)
         .bind(given)
@@ -94,8 +110,8 @@ impl Db {
         .fetch_all(&self.0)
         .await?;
 
-        let recent_rows = sqlx::query_as::<_, (i64, String, String, i64, i64, i64, String)>(
-            "SELECT id, difficulty, prompt, answer, given, correct, created_at
+        let recent_rows = sqlx::query_as::<_, (i64, String, String, String, i64, i64, i64, String)>(
+            "SELECT id, difficulty, topic, prompt, answer, given, correct, created_at
              FROM attempts ORDER BY id DESC LIMIT 10",
         )
         .fetch_all(&self.0)
@@ -119,13 +135,14 @@ impl Db {
             recent: recent_rows
                 .into_iter()
                 .map(
-                    |(id, difficulty, prompt, answer, given, correct, created_at)| AttemptRow {
+                    |(id, difficulty, topic, prompt, answer, given, correct, created_at)| AttemptRow {
                         answer,
                         correct: correct != 0,
                         created_at,
                         given,
                         id,
                         difficulty,
+                        topic,
                         prompt,
                     },
                 )
