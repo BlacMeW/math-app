@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Algebra Practice</title>
+<style>
+  :root {
+    --bg: #0f172a; --card: #1e293b; --accent: #38bdf8;
+    --ok: #34d399; --bad: #f87171; --text: #e2e8f0; --muted: #94a3b8;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: system-ui, -apple-system, sans-serif;
+    background: var(--bg); color: var(--text);
+    min-height: 100vh; display: flex; flex-direction: column; align-items: center;
+    padding: 2rem 1rem;
+  }
+  h1 { font-size: 1.6rem; margin-bottom: .25rem; }
+  .subtitle { color: var(--muted); margin-bottom: 1.5rem; }
+  .card {
+    background: var(--card); border-radius: 16px; padding: 1.5rem;
+    width: 100%; max-width: 480px; margin-bottom: 1rem;
+    box-shadow: 0 10px 30px rgba(0,0,0,.35);
+  }
+  .difficulty { display: flex; gap: .5rem; margin-bottom: 1rem; }
+  .difficulty button {
+    flex: 1; padding: .5rem; border-radius: 8px; border: 1px solid #334155;
+    background: transparent; color: var(--muted); cursor: pointer; font-size: .9rem;
+  }
+  .difficulty button.active { background: var(--accent); color: #0f172a; border-color: var(--accent); font-weight: 600; }
+  .equation {
+    font-size: 2.2rem; text-align: center; margin: 1.25rem 0; font-weight: 700;
+    letter-spacing: .03em;
+  }
+  input[type=number] {
+    width: 100%; padding: .75rem; font-size: 1.2rem; border-radius: 10px;
+    border: 1px solid #334155; background: #0f172a; color: var(--text); text-align: center;
+  }
+  .actions { display: flex; gap: .5rem; margin-top: 1rem; }
+  button.primary {
+    flex: 1; padding: .75rem; border: none; border-radius: 10px;
+    background: var(--accent); color: #0f172a; font-size: 1rem; font-weight: 700; cursor: pointer;
+  }
+  button.ghost {
+    padding: .75rem 1rem; border: 1px solid #334155; border-radius: 10px;
+    background: transparent; color: var(--muted); cursor: pointer;
+  }
+  .feedback { text-align: center; margin-top: 1rem; font-weight: 700; min-height: 1.5rem; font-size: 1.1rem; }
+  .feedback.ok { color: var(--ok); } .feedback.bad { color: var(--bad); }
+  .hint { color: var(--muted); text-align: center; margin-top: .5rem; font-size: .9rem; }
+  table { width: 100%; border-collapse: collapse; font-size: .85rem; }
+  th, td { padding: .4rem .5rem; text-align: left; border-bottom: 1px solid #334155; }
+  th { color: var(--muted); font-weight: 500; }
+  .ok-text { color: var(--ok); } .bad-text { color: var(--bad); }
+  .stats-row { display: flex; gap: 1rem; margin-bottom: 1rem; }
+  .stat { flex: 1; text-align: center; }
+  .stat .num { font-size: 1.6rem; font-weight: 800; color: var(--accent); }
+  .stat .label { font-size: .75rem; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+  h2 { font-size: 1rem; margin-bottom: .75rem; color: var(--muted); }
+</style>
+</head>
+<body>
+  <h1>Algebra Practice</h1>
+  <p class="subtitle">Solve for x and track your progress</p>
+
+  <div class="card">
+    <div class="difficulty">
+      <button data-d="easy" class="active">Easy</button>
+      <button data-d="medium">Medium</button>
+      <button data-d="hard">Hard</button>
+    </div>
+    <div class="equation" id="equation">Press Check answer to start</div>
+    <input type="number" id="answer" placeholder="x = ?" autocomplete="off">
+    <div class="actions">
+      <button class="ghost" id="hintBtn">Hint</button>
+      <button class="primary" id="submitBtn">Check answer</button>
+    </div>
+    <div class="feedback" id="feedback"></div>
+    <div class="hint" id="hint"></div>
+  </div>
+
+  <div class="card">
+    <h2>Your progress</h2>
+    <div class="stats-row">
+      <div class="stat"><div class="num" id="statTotal">0</div><div class="label">Attempted</div></div>
+      <div class="stat"><div class="num" id="statCorrect">0</div><div class="label">Correct</div></div>
+      <div class="stat"><div class="num" id="statAcc">0%</div><div class="label">Accuracy</div></div>
+    </div>
+    <table>
+      <thead><tr><th>Equation</th><th>Your x</th><th>Result</th></tr></thead>
+      <tbody id="recent"><tr><td colspan="3" style="color:var(--muted)">No attempts yet</td></tr></tbody>
+    </table>
+  </div>
+
+<script>
+let current = null;
+let difficulty = 'easy';
+let busy = false;
+
+const $ = (id) => document.getElementById(id);
+
+document.querySelectorAll('.difficulty button').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.difficulty button').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    difficulty = btn.dataset.d;
+    nextQuestion();
+  });
+});
+
+$('hintBtn').addEventListener('click', () => {
+  $('hint').textContent = current ? current.hint : '';
+});
+
+$('submitBtn').addEventListener('click', () => {
+  if (busy) return;
+  if (!current) { nextQuestion(); return; }
+  const raw = $('answer').value.trim();
+  if (raw === '') { $('feedback').textContent = 'Enter a value for x first'; $('feedback').className = 'feedback bad'; return; }
+  submit(parseInt(raw, 10));
+});
+
+$('answer').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('submitBtn').click(); });
+
+async function nextQuestion() {
+  busy = true;
+  $('feedback').textContent = ''; $('feedback').className = 'feedback';
+  $('hint').textContent = ''; $('answer').value = '';
+  try {
+    const res = await fetch('/api/question', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ difficulty })
+    });
+    const data = await res.json();
+    current = data.question;
+    $('equation').textContent = current.prompt;
+  } finally { busy = false; }
+}
+
+async function submit(given) {
+  busy = true;
+  try {
+    const res = await fetch('/api/answer', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        prompt: current.prompt,
+        difficulty: current.difficulty,
+        answer: given,
+        correct_answer: current.answer
+      })
+    });
+    const data = await res.json();
+    if (data.correct) {
+      $('feedback').textContent = 'Correct! 🎉';
+      $('feedback').className = 'feedback ok';
+    } else {
+      $('feedback').textContent = 'Not quite — the answer was x = ' + current.answer;
+      $('feedback').className = 'feedback bad';
+    }
+    renderStats(data.stats);
+    await nextQuestion();
+  } catch {
+    $('feedback').textContent = 'Network error — try again';
+    $('feedback').className = 'feedback bad';
+  } finally { busy = false; }
+}
+
+function renderStats(stats) {
+  $('statTotal').textContent = stats.total;
+  $('statCorrect').textContent = stats.correct;
+  $('statAcc').textContent = stats.accuracy_pct + '%';
+  const tbody = $('recent');
+  tbody.innerHTML = '';
+  for (const row of stats.recent) {
+    const tr = document.createElement('tr');
+    tr.innerHTML = '<td>' + escapeHtml(row.prompt) + '</td><td>' + row.given +
+      '</td><td class="' + (row.correct ? 'ok-text">✓' : 'bad-text">✗') + '</td>';
+    tbody.appendChild(tr);
+  }
+}
+
+function escapeHtml(s) {
+  return s.replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+nextQuestion();
+fetch('/api/stats').then(r => r.json()).then(renderStats).catch(() => {});
+</script>
+</body>
+</html>

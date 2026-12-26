@@ -1,0 +1,152 @@
+//! SQLite persistence for student progress.
+//!
+//! Uses sqlx with the bundled SQLite so no system C library is required.
+//! A single table `attempts` stores every graded question.
+
+use crate::generator::Difficulty;
+use serde::Serialize;
+
+#[derive(Clone)]
+pub struct Db(pub sqlx::SqlitePool);
+
+#[derive(Debug, Serialize)]
+pub struct Stats {
+    pub total: u64,
+    pub correct: u64,
+    pub accuracy_pct: f64,
+    pub by_difficulty: Vec<DifficultyStats>,
+    pub recent: Vec<AttemptRow>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DifficultyStats {
+    pub difficulty: Difficulty,
+    pub total: u64,
+    pub correct: u64,
+    pub accuracy_pct: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AttemptRow {
+    pub id: i64,
+    pub difficulty: String,
+    pub prompt: String,
+    pub answer: i64,
+    pub given: i64,
+    pub correct: bool,
+    pub created_at: String,
+}
+
+impl Db {
+    /// Open (or create) the database file and run migrations.
+    pub async fn open(url: &str) -> Result<Self, sqlx::Error> {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1) // one writer at a time keeps SQLite happy
+            .connect(url)
+            .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS attempts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                difficulty TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                answer INTEGER NOT NULL,
+                given INTEGER NOT NULL,
+                correct INTEGER NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )",
+        )
+        .execute(&pool)
+        .await?;
+        Ok(Self(pool))
+    }
+
+    pub async fn record(
+        &self,
+        d: Difficulty,
+        prompt: &str,
+        answer: i64,
+        given: i64,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO attempts (difficulty, prompt, answer, given, correct)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(d_str(d))
+        .bind(prompt)
+        .bind(answer)
+        .bind(given)
+        .bind(i64::from(answer == given))
+        .execute(&self.0)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn stats(&self) -> Result<Stats, sqlx::Error> {
+        let (total, correct) =
+            sqlx::query_as::<_, (i64, i64)>("SELECT COUNT(*), COALESCE(SUM(correct), 0) FROM attempts")
+                .fetch_one(&self.0)
+                .await?;
+
+        let diff_rows = sqlx::query_as::<_, (String, i64, i64)>(
+            "SELECT difficulty, COUNT(*), COALESCE(SUM(correct), 0)
+             FROM attempts GROUP BY difficulty ORDER BY difficulty",
+        )
+        .fetch_all(&self.0)
+        .await?;
+
+        let recent_rows = sqlx::query_as::<_, (i64, String, String, i64, i64, i64, String)>(
+            "SELECT id, difficulty, prompt, answer, given, correct, created_at
+             FROM attempts ORDER BY id DESC LIMIT 10",
+        )
+        .fetch_all(&self.0)
+        .await?;
+
+        let total = total as u64;
+        let correct = correct as u64;
+
+        Ok(Stats {
+            accuracy_pct: pct(correct, total),
+            by_difficulty: diff_rows
+                .into_iter()
+                .map(|(difficulty, total, correct)| DifficultyStats {
+                    accuracy_pct: pct(correct as u64, total as u64),
+                    correct: correct as u64,
+                    difficulty: Difficulty::parse(&difficulty).unwrap_or(Difficulty::Easy),
+                    total: total as u64,
+                })
+                .collect(),
+            correct,
+            recent: recent_rows
+                .into_iter()
+                .map(
+                    |(id, difficulty, prompt, answer, given, correct, created_at)| AttemptRow {
+                        answer,
+                        correct: correct != 0,
+                        created_at,
+                        given,
+                        id,
+                        difficulty,
+                        prompt,
+                    },
+                )
+                .collect(),
+            total,
+        })
+    }
+}
+
+fn pct(correct: u64, total: u64) -> f64 {
+    if total == 0 {
+        0.0
+    } else {
+        (correct as f64 / total as f64 * 1000.0).round() / 10.0
+    }
+}
+
+fn d_str(d: Difficulty) -> &'static str {
+    match d {
+        Difficulty::Easy => "easy",
+        Difficulty::Medium => "medium",
+        Difficulty::Hard => "hard",
+    }
+}
