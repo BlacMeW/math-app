@@ -1,0 +1,187 @@
+# Math App
+
+Offline algebra & calculus practice web app for students, with a built-in **Nanbeige4.3-3B** offline LLM for AI-generated questions, hints, explanations, and an "Ask AI" chat.
+
+- **Backend**: Rust + [axum](https://github.com/tokio-rs/axum) + [sqlx](https://github.com/launchbadge/sqlx) (SQLite)
+- **AI**: [llama-cpp-2](https://github.com/utilityai/llama-cpp-2-rs) running Nanbeige4.3-3B (GGUF, Q4_K_M) **in-process**, fully offline
+- **Frontend**: Single-file vanilla JS + [KaTeX](https://katex.org/) for visual math rendering (vendored, no CDN)
+- **No internet required at runtime** — everything (model, math fonts, scripts) is local
+
+## Features
+
+| Feature | Description |
+|---|---|
+| 📚 4 topics × 3 difficulties | Algebra, Derivatives, Limits, Integrals × easy / medium / hard |
+| 🤖 AI question generation | Nanbeige4.3-3B generates questions; automatic rule-based fallback when the model is missing |
+| ✅ Server-side grading | Answers are graded on the server (not manipulable from the browser) |
+| 📊 Progress tracking | Stats (total, correct, streak) persisted in SQLite |
+| 💡 Hints & explanations | Context-aware hints and worked explanations per question |
+| 💬 "Ask AI" chat | Free-form math questions answered by the local model |
+| 🔽 Model download guidance | In-app banner with download link + status endpoint |
+| 🔢 Visual math rendering | LaTeX notation rendered visually with KaTeX, XSS-safe |
+| 📴 Fully offline | No CDN, no telemetry; works on a disconnected machine |
+
+All question answers are **integers**, which keeps grading simple and unambiguous.
+
+## Quick Start (အမြန်စတင်နည်း)
+
+```bash
+# 1. Build (first build takes a few minutes — llama.cpp compiles from source)
+cargo build --release
+
+# 2. Run
+./target/release/math-app
+
+# 3. Open http://localhost:3000 in your browser
+```
+
+> **Note:** The app works immediately **without** the AI model — question
+> generation falls back to the built-in rule-based generator. To enable the
+> offline LLM, add the model file as described in [Model Setup](#model-setup).
+
+The server binds the first free port starting at **3000** (tries 3000–3100). If 3000 is busy, check the startup log for the actual port.
+
+## Model Setup
+
+The offline AI features use **Nanbeige4.3-3B** quantized to **Q4_K_M GGUF** (~2.6 GB).
+
+1. Download the **Q4_K_M** GGUF file from
+   [huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF)
+2. Save it in the project folder as:
+   ```
+   models/nanbeige4.3-3b-q4_k_m.gguf
+   ```
+   Or point to a custom location with the environment variable:
+   ```bash
+   export NANBEIGE_MODEL_PATH=/path/to/your/model.gguf
+   ./target/release/math-app
+   ```
+3. Restart the app and refresh the page.
+
+> [!NOTE]
+> The `models/` directory is gitignored — the 2.6 GB model file is **never** committed.
+
+### Checking model status
+
+```bash
+curl http://localhost:3000/api/llm/status
+```
+
+```json
+{ "available": true, "model_path": ".../models/nanbeige4.3-3b-q4_k_m.gguf", "message": "..." }
+```
+
+If `available` is `false`, the app is running in rule-based fallback mode (still fully usable for practice). The in-app banner also shows download instructions.
+
+> [!IMPORTANT]
+> The model loads on a dedicated background worker thread. The first AI request
+> may take a while (model load + first-token latency); subsequent requests are
+> faster. If the load fails for any reason, requests transparently fall back to
+> the rule-based generator.
+
+## Running & Building
+
+### Prerequisites
+
+- **Rust** toolchain (edition 2021) — install via [rustup](https://rustup.rs/)
+- **C/C++ build tools** for compiling llama.cpp:
+  - macOS: `xcode-select --install` (clang is bundled with Xcode CLT)
+  - Linux: `build-essential` + `cmake` (e.g. `sudo apt install build-essential cmake`)
+
+### Commands
+
+```bash
+cargo build            # debug build
+cargo build --release  # optimized build (recommended for daily use)
+cargo run              # build + run (debug)
+cargo test             # run the test suite
+cargo fmt              # format code
+cargo clippy           # lint
+```
+
+The SQLite database `math-app.db` is created automatically in the project root on first run (`mode=rwc`). Delete it to reset all progress.
+
+## API Reference
+
+All request/response bodies are JSON. Static frontend files are served from `static/`.
+
+| Method | Endpoint | Body | Description |
+|---|---|---|---|
+| POST | `/api/question` | `{"difficulty": "easy\|medium\|hard", "topic": "algebra\|derivatives\|limits\|integrals"}` | Rule-based question generation |
+| POST | `/api/llm/question` | same as above | LLM-generated question; returns `{"question", "source": "llm"\|"fallback"}` |
+| POST | `/api/llm/chat` | `{"prompt": "..."}` (max 2000 chars) | Free-form "Ask AI" chat; returns `{"answer", "source"}` |
+| GET | `/api/llm/status` | — | `{"available", "model_path", "message"}` |
+| POST | `/api/hint` | `{"prompt", "hint?", "topic?", "difficulty?"}` | Generate a hint for the current question |
+| POST | `/api/explain` | `{"prompt", "correct_answer"}` | Explanation with the correct answer |
+| POST | `/api/answer` | `{"prompt", "user_answer", ...}` | Grade the answer, record to DB; returns `{"correct", "stats"}` |
+| GET | `/api/stats` | — | Aggregate progress statistics |
+
+Defaults: `topic` = `algebra`, `difficulty` = `easy`. All answers are integers.
+
+Example:
+
+```bash
+curl -s -X POST http://localhost:3000/api/llm/question \
+  -H "Content-Type: application/json" \
+  -d '{"difficulty":"medium","topic":"derivatives"}'
+```
+
+## Project Layout
+
+```
+math-app/
+├── src/
+│   ├── main.rs        # axum router, request handlers, server bootstrap
+│   ├── llm.rs         # LlmClient — llama-cpp-2 worker thread, env config, fallback signaling
+│   ├── generator.rs   # rule-based algebra question generator
+│   ├── calculus.rs    # rule-based derivatives / limits / integrals generator (LaTeX prompts)
+│   └── db.rs          # SQLite persistence (sqlx)
+├── static/
+│   ├── index.html     # single-file frontend (vanilla JS, XSS-safe math rendering)
+│   └── katex/         # vendored KaTeX JS/CSS + woff2 fonts (offline)
+├── models/            # GGUF model files (gitignored)
+├── tests/             # integration tests
+├── math-app.db        # SQLite database (gitignored, auto-created)
+└── Cargo.toml
+```
+
+## Testing
+
+```bash
+cargo test
+```
+
+21 tests cover the rule-based generators (algebra + calculus), grading logic, statistics, and API handlers. All tests must pass before merging changes.
+
+> [!TIP]
+> `cargo clippy` currently reports known dead-code warnings for
+> `WorkerOutput` / `WorkerInput::Shutdown` in `src/llm.rs` — these are expected
+> and part of the worker-thread lifecycle scaffolding.
+
+## Development Guidelines
+
+Conventions to keep the codebase healthy:
+
+1. **Keep it offline.** No CDN links, no external HTTP calls at runtime. Any new asset (JS, CSS, fonts) must be vendored into `static/`.
+2. **XSS-safe math rendering.** The frontend `setMath()` helper sets `textContent` first, then runs `renderMathInElement` with `throwOnError: false`. Never insert user/LLM-controlled strings via `innerHTML`.
+3. **Integer answers only.** Grading is exact-match on integers. If you add question types, keep answers integer-valued.
+4. **Preserve API contracts.** Existing request/response shapes are relied on by the frontend and tests — extend, don't break.
+5. **Cache-bust static assets.** When changing files referenced by `index.html` (e.g. KaTeX paths), bump the `?v=N` query suffix so browsers pick up the new version.
+6. **Fallback must always work.** Any new AI feature needs a rule-based fallback path so the app degrades gracefully when the model file is absent.
+7. **Never commit model files or the database.** `models/` and `math-app.db*` are gitignored — keep them that way.
+8. **Run `cargo test` and `cargo fmt`** before committing.
+
+## Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| Port 3000 already in use | The app auto-increments up to 3100; check the startup log line for the actual port. Kill stale servers with `lsof -ti:3000 | xargs kill` if desired. |
+| UI doesn't reflect changes after an update | Hard-refresh the browser (`Cmd+Shift+R` on macOS, `Ctrl+Shift+R` on Linux) to bypass cached static files. |
+| "Model not found" banner | See [Model Setup](#model-setup). Download the GGUF and restart the app. |
+| AI answers always come from `fallback` | Model file missing or failed to load — check `/api/llm/status` and the server log. |
+| First AI request is slow | Expected: the model loads lazily on a background thread; later requests are faster. |
+| Build fails compiling llama.cpp | Install C/C++ toolchain (`xcode-select --install` on macOS, `build-essential` + `cmake` on Linux). |
+
+## License
+
+Personal/educational project. Check the Nanbeige4.3-3B model's own license on Hugging Face before redistributing the model file.

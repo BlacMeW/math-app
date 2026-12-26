@@ -222,7 +222,7 @@
 <script src="/katex/katex.min.js?v=2"></script>
 <script src="/katex/contrib/auto-render.min.js?v=2"></script>
 <script>
-// Render LaTeX ($...$ / $$...$$) inside an element as visual math via KaTeX.
+// Render LaTeX ($...$, $$...$$, \(...\), \[...\]) inside an element as visual math via KaTeX.
 // XSS-safe: textContent first, then KaTeX renders the text nodes.
 function setMath(el, text) {
   el.textContent = text;
@@ -231,7 +231,9 @@ function setMath(el, text) {
       renderMathInElement(el, {
         delimiters: [
           {left: '$$', right: '$$', display: true},
-          {left: '$', right: '$', display: false}
+          {left: '$', right: '$', display: false},
+          {left: '\\[', right: '\\]', display: true},
+          {left: '\\(', right: '\\)', display: false}
         ],
         throwOnError: false
       });
