@@ -26,20 +26,42 @@ impl Difficulty {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Topic {
+    Algebra,
+    Derivatives,
+    Limits,
+    Integrals,
+}
+
+impl Topic {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "algebra" => Some(Self::Algebra),
+            "derivatives" => Some(Self::Derivatives),
+            "limits" => Some(Self::Limits),
+            "integrals" => Some(Self::Integrals),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Question {
     /// Deterministic id so the client can grade against it (uuid-free).
     pub id: u64,
+    pub topic: Topic,
     pub difficulty: Difficulty,
-    /// The equation to solve, e.g. "3x + 5 = 14".
+    /// The question to answer, e.g. "3x + 5 = 14" or "d/dx (4x + 2)".
     pub prompt: String,
-    /// The correct value of x.
+    /// The correct answer (always an integer).
     pub answer: i64,
     /// A short hint shown on request.
     pub hint: String,
 }
 
-/// Generate a random question for the given difficulty.
+/// Generate a random algebra question for the given difficulty.
 pub fn generate(difficulty: Difficulty) -> Question {
     let mut rng = rand::thread_rng();
     match difficulty {
@@ -49,7 +71,7 @@ pub fn generate(difficulty: Difficulty) -> Question {
     }
 }
 
-fn nonzero(rng: &mut impl Rng, lo: i64, hi: i64) -> i64 {
+pub fn nonzero(rng: &mut impl Rng, lo: i64, hi: i64) -> i64 {
     loop {
         let v = rng.gen_range(lo..=hi);
         if v != 0 {
@@ -65,6 +87,7 @@ fn generate_easy(rng: &mut impl Rng) -> Question {
     let c = a * x;
     Question {
         id: rng.gen(),
+        topic: Topic::Algebra,
         difficulty: Difficulty::Easy,
         prompt: format!("{a}x = {c}"),
         answer: x,
@@ -80,6 +103,7 @@ fn generate_medium(rng: &mut impl Rng) -> Question {
     let c = a * x + b;
     Question {
         id: rng.gen(),
+        topic: Topic::Algebra,
         difficulty: Difficulty::Medium,
         prompt: format!("{a}x + {b} = {c}"),
         answer: x,
@@ -101,6 +125,7 @@ fn generate_hard(rng: &mut impl Rng) -> Question {
             let d = a * x - b;
             Question {
                 id: rng.gen(),
+                topic: Topic::Algebra,
                 difficulty: Difficulty::Hard,
                 prompt: format!("{a}x - {b} = {d}"),
                 answer: x,
@@ -116,6 +141,7 @@ fn generate_hard(rng: &mut impl Rng) -> Question {
             }
             Question {
                 id: rng.gen(),
+                topic: Topic::Algebra,
                 difficulty: Difficulty::Hard,
                 prompt: format!("{a}x + {b} = {c}x + {}", b + diff * x),
                 answer: x,
@@ -129,6 +155,7 @@ fn generate_hard(rng: &mut impl Rng) -> Question {
             let d = a * (x + inner);
             Question {
                 id: rng.gen(),
+                topic: Topic::Algebra,
                 difficulty: Difficulty::Hard,
                 prompt: format!("{a}(x + {inner}) = {d}"),
                 answer: x,
