@@ -345,6 +345,7 @@
 <script src="/katex/katex.min.js?v=2"></script>
 <script src="/katex/contrib/auto-render.min.js?v=2"></script>
 <script>
+const $ = (id) => document.getElementById(id);
 // Render LaTeX ($...$, $$...$$, \(...\), \[...\]) inside an element as visual math via KaTeX.
 // XSS-safe: textContent first, then KaTeX renders the text nodes.
 function setMath(el, text) {
@@ -363,46 +364,141 @@ function setMath(el, text) {
     } catch (e) { /* plain text fallback */ }
   }
 }
+// Stream a POST endpoint that replies with SSE-style events.
+// Resolves to { text, ok } — ok=false means no tokens arrived (model
+// unavailable or network trouble), so callers can fall back to JSON.
+async function streamLLM(url, body, onText) {
+  let res;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+  } catch { return { text: '', ok: false }; }
+  const ctype = res.headers.get('content-type') || '';
+  if (!res.ok || !ctype.includes('text/event-stream') || !res.body) {
+    return { text: '', ok: false };
+  }
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = '', full = '', got = false;
+  const drain = () => {
+    let idx;
+    while ((idx = buf.indexOf('\n\n')) !== -1) {
+      const evt = buf.slice(0, idx);
+      buf = buf.slice(idx + 2);
+      const evLine = evt.split('\n').find(l => l.startsWith('event:'));
+      const evName = evLine ? evLine.slice(6).trim() : 'message';
+      if (evName === 'unavailable') return false;
+      for (const line of evt.split('\n')) {
+        if (!line.startsWith('data:')) continue;
+        try {
+          const j = JSON.parse(line.slice(5));
+          if (typeof j.t === 'string') {
+            full += j.t;
+            got = true;
+            onText(full);
+          }
+        } catch { /* ignore malformed frame */ }
+      }
+    }
+    return true;
+  };
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      if (!drain()) { try { reader.cancel(); } catch {} break; }
+    }
+  } catch { /* stream dropped mid-flight; return what we have */ }
+  return { text: full, ok: got };
+}
+
 let current = null;
 let difficulty = 'easy';
 let topic = 'algebra';
 let busy = false;
 let currentVisual = null;
 
+// ---- Interactive canvas plotting ----
+// Vanilla-JS canvas plot with hover crosshair + coordinate readout, wheel zoom,
+// drag-to-pan and double-click reset. Frontend-only; no external libraries.
+
+let view = null;          // current view window {x_min,x_max,y_min,y_max}
+let basePayload = null;   // payload the current view was derived from
+let hover = null;         // {x, y} in world coordinates, or null
+let dragging = null;      // {startX, startY, view} while panning
+
+function resetView(payload) {
+  view = Object.assign({}, payload.window);
+  hover = null;
+}
+
+function viewChanged() {
+  if (basePayload && view) drawCanvasVisual(basePayload, view);
+}
+
+function worldFromEvent(canvas, e) {
+  const rect = canvas.getBoundingClientRect();
+  const sx = e.clientX - rect.left;
+  const sy = e.clientY - rect.top;
+  return {
+    x: view.x_min + sx / rect.width * (view.x_max - view.x_min),
+    y: view.y_min + (rect.height - sy) / rect.height * (view.y_max - view.y_min)
+  };
+}
+
+// Nearest point on the first non-fill curve to a world x (for crosshair snapping).
+function nearestCurvePoint(payload, x) {
+  let best = null;
+  for (const curve of (payload.curves || [])) {
+    if (curve.fill) continue;
+    const y = curve.c0 + curve.c1 * x + curve.c2 * x * x;
+    if (best === null) best = { x, y };
+  }
+  if (best === null && (payload.curves || []).length > 0) {
+    const curve = payload.curves[0];
+    best = { x, y: curve.c0 + curve.c1 * x + curve.c2 * x * x };
+  }
+  return best;
+}
+
 async function drawVisual(payload) {
   const canvas = $('graph');
   if (!canvas || !payload || !payload.window) return;
   const img = $('plotImg');
 
-  // Try server-side matplotlib rendering first; fall back to canvas if unavailable.
+  // Try server-side matplotlib rendering first (static PNG, no interactivity).
+  // If it succeeds we still keep the interactive canvas as a togglable fallback.
   if (img) {
+    img.style.display = 'none';
+    canvas.style.display = 'block';
     try {
       const resp = await fetch('/api/plot', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      if (resp.ok) {
+      if (resp.ok && img.style.display === 'none') {
         const blob = await resp.blob();
-        if (blob.type === 'image/png') {
+        if (blob.type === 'image/png' && img.style.display === 'none') {
           img.src = URL.createObjectURL(blob);
           img.style.display = 'block';
-          canvas.style.display = 'none';
           return;
         }
       }
-    } catch (e) { /* fall through to canvas */ }
-    img.style.display = 'none';
-    canvas.style.display = 'block';
+    } catch (e) { /* fall through to interactive canvas */ }
   }
 
-  drawCanvasVisual(payload);
+  drawCanvasVisual(payload, payload.window);
 }
 
-function drawCanvasVisual(payload) {
+function drawCanvasVisual(payload, win) {
   const canvas = $('graph');
-  if (!canvas || !payload || !payload.window) return;
-  const w = payload.window;
+  if (!canvas || !payload || !win) return;
+  const w = win;
   const dpr = window.devicePixelRatio || 1;
   const cssW = canvas.clientWidth || 600;
   const cssH = canvas.clientHeight || 300;
@@ -417,13 +513,21 @@ function drawCanvasVisual(payload) {
   const px = (x) => (x - xMin) / (xMax - xMin) * cssW;
   const py = (y) => cssH - (y - yMin) / (yMax - yMin) * cssH;
 
-  // grid lines
+  // grid lines (adaptive step so zooming keeps ~8-16 lines)
+  const niceStep = (range) => {
+    const raw = range / 10;
+    const pow = Math.pow(10, Math.floor(Math.log10(raw)));
+    const m = raw / pow;
+    return (m < 1.5 ? 1 : m < 3.5 ? 2 : m < 7.5 ? 5 : 10) * pow;
+  };
+  const xStep = niceStep(xMax - xMin);
+  const yStep = niceStep(yMax - yMin);
+
   ctx.lineWidth = 1;
   ctx.strokeStyle = 'rgba(148, 163, 184, 0.10)';
-  for (let gx = Math.ceil(xMin); gx <= xMax; gx += 1) {
+  for (let gx = Math.ceil(xMin / xStep) * xStep; gx <= xMax; gx += xStep) {
     ctx.beginPath(); ctx.moveTo(px(gx), 0); ctx.lineTo(px(gx), cssH); ctx.stroke();
   }
-  const yStep = Math.max(1, Math.round((yMax - yMin) / 10));
   for (let gy = Math.ceil(yMin / yStep) * yStep; gy <= yMax; gy += yStep) {
     ctx.beginPath(); ctx.moveTo(0, py(gy)); ctx.lineTo(cssW, py(gy)); ctx.stroke();
   }
@@ -434,18 +538,24 @@ function drawCanvasVisual(payload) {
   if (yMin <= 0 && yMax >= 0) { ctx.beginPath(); ctx.moveTo(0, py(0)); ctx.lineTo(cssW, py(0)); ctx.stroke(); }
   if (xMin <= 0 && xMax >= 0) { ctx.beginPath(); ctx.moveTo(px(0), 0); ctx.lineTo(px(0), cssH); ctx.stroke(); }
 
-  // tick labels
+  // tick labels with adaptive precision
+  const fmt = (v) => {
+    const a = Math.abs(v);
+    if (a >= 1000 || (a > 0 && a < 0.01)) return v.toExponential(1);
+    if (a >= 10) return String(Math.round(v * 10) / 10);
+    return String(Math.round(v * 100) / 100);
+  };
   ctx.fillStyle = 'rgba(148, 163, 184, 0.85)';
   ctx.font = '10px sans-serif';
   ctx.textAlign = 'center';
-  for (let gx = Math.ceil(xMin); gx <= xMax; gx += (xMax - xMin) > 16 ? 2 : 1) {
-    if (gx === 0) continue;
-    ctx.fillText(String(gx), px(gx), Math.min(cssH - 3, Math.max(11, py(0) + 12)));
+  for (let gx = Math.ceil(xMin / xStep) * xStep; gx <= xMax; gx += xStep) {
+    if (Math.abs(gx) < xStep / 2) continue;
+    ctx.fillText(fmt(gx), px(gx), Math.min(cssH - 3, Math.max(11, py(0) + 12)));
   }
   ctx.textAlign = 'left';
   for (let gy = Math.ceil(yMin / yStep) * yStep; gy <= yMax; gy += yStep) {
-    if (gy === 0) continue;
-    ctx.fillText(String(gy), Math.min(cssW - 20, Math.max(2, px(0) + 4)), py(gy) - 3);
+    if (Math.abs(gy) < yStep / 2) continue;
+    ctx.fillText(fmt(gy), Math.min(cssW - 34, Math.max(2, px(0) + 4)), py(gy) - 3);
   }
 
   // curves (screenshot palette: cyan curve, translucent fill, amber accents)
@@ -479,6 +589,7 @@ function drawCanvasVisual(payload) {
   // points + labels
   for (const p of (payload.points || [])) {
     const X = px(p.x), Y = py(p.y);
+    if (X < -20 || X > cssW + 20 || Y < -20 || Y > cssH + 20) continue;
     ctx.beginPath();
     ctx.arc(X, Y, 5, 0, Math.PI * 2);
     if (p.open) {
@@ -494,12 +605,119 @@ function drawCanvasVisual(payload) {
       ctx.fillText(String(p.label), Math.min(cssW - 90, X + 9), Math.max(12, Y - 9));
     }
   }
+
+  // hover crosshair + snapped coordinate readout
+  if (hover) {
+    const snapped = nearestCurvePoint(payload, hover.x);
+    const hx = snapped ? snapped.x : hover.x;
+    const hy = snapped ? snapped.y : hover.y;
+    const X = px(hx), Y = py(hy);
+    ctx.save();
+    ctx.setLineDash([4, 4]);
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.45)';
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(X, 0); ctx.lineTo(X, cssH); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(0, Y); ctx.lineTo(cssW, Y); ctx.stroke();
+    ctx.restore();
+    if (snapped) {
+      ctx.beginPath();
+      ctx.arc(X, Y, 4.5, 0, Math.PI * 2);
+      ctx.fillStyle = '#38bdf8'; ctx.fill();
+      ctx.strokeStyle = '#0a1120'; ctx.lineWidth = 1.5; ctx.stroke();
+    }
+    // readout chip
+    const label = '(' + fmt(hx) + ', ' + fmt(hy) + ')';
+    ctx.font = '11px sans-serif';
+    const tw = ctx.measureText(label).width;
+    let lx = X + 10, ly = Y - 22;
+    if (lx + tw + 12 > cssW) lx = X - tw - 22;
+    if (ly < 4) ly = Y + 12;
+    ctx.fillStyle = 'rgba(10, 17, 32, 0.9)';
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.5)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    if (ctx.roundRect) ctx.roundRect(lx - 6, ly - 11, tw + 12, 18, 5);
+    else ctx.rect(lx - 6, ly - 11, tw + 12, 18);
+    ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#7dd3fc';
+    ctx.textAlign = 'left';
+    ctx.fillText(label, lx, ly + 3);
+  }
+
+  // zoom/pan hint chip
+  ctx.fillStyle = 'rgba(148, 163, 184, 0.55)';
+  ctx.font = '9px sans-serif';
+  ctx.textAlign = 'right';
+  ctx.fillText('scroll: zoom · drag: pan · double-click: reset', cssW - 6, cssH - 6);
+}
+
+function attachCanvasInteraction() {
+  const canvas = $('graph');
+  if (!canvas) return;
+
+  canvas.addEventListener('mousemove', (e) => {
+    if (!view) return;
+    if (dragging) {
+      const rect = canvas.getBoundingClientRect();
+      const dx = (e.clientX - dragging.startX) / rect.width * (dragging.view.x_max - dragging.view.x_min);
+      const dy = (e.clientY - dragging.startY) / rect.height * (dragging.view.y_max - dragging.view.y_min);
+      view.x_min = dragging.view.x_min - dx;
+      view.x_max = dragging.view.x_max - dx;
+      view.y_min = dragging.view.y_min + dy;
+      view.y_max = dragging.view.y_max + dy;
+      viewChanged();
+      return;
+    }
+    hover = worldFromEvent(canvas, e);
+    viewChanged();
+  });
+
+  canvas.addEventListener('mouseleave', () => {
+    if (hover) { hover = null; viewChanged(); }
+  });
+
+  canvas.addEventListener('mousedown', (e) => {
+    if (!view) return;
+    e.preventDefault();
+    dragging = { startX: e.clientX, startY: e.clientY, view: Object.assign({}, view) };
+    canvas.style.cursor = 'grabbing';
+  });
+
+  window.addEventListener('mouseup', () => {
+    if (dragging) { dragging = null; canvas.style.cursor = 'crosshair'; }
+  });
+
+  canvas.addEventListener('wheel', (e) => {
+    if (!view || !basePayload) return;
+    e.preventDefault();
+    const focus = worldFromEvent(canvas, e);
+    const factor = e.deltaY > 0 ? 1.15 : 1 / 1.15;
+    const bw = basePayload.window.x_max - basePayload.window.x_min;
+    const nw = (view.x_max - view.x_min) * factor;
+    if (nw < bw / 200 || nw > bw * 10) return;
+    const nh = (view.y_max - view.y_min) * factor;
+    const rx = (focus.x - view.x_min) / (view.x_max - view.x_min);
+    const ry = (focus.y - view.y_min) / (view.y_max - view.y_min);
+    view.x_min = focus.x - rx * nw;
+    view.x_max = focus.x + (1 - rx) * nw;
+    view.y_min = focus.y - ry * nh;
+    view.y_max = focus.y + (1 - ry) * nh;
+    viewChanged();
+  }, { passive: false });
+
+  canvas.addEventListener('dblclick', () => {
+    if (basePayload) { resetView(basePayload); viewChanged(); }
+  });
+
+  canvas.style.cursor = 'crosshair';
 }
 
 function showVisual(payload) {
   const panel = $('visual');
   if (!panel) return;
   currentVisual = payload;
+  basePayload = payload;
+  resetView(payload);
   const stepsEl = $('steps');
   stepsEl.textContent = '';
   (payload.steps || []).forEach((s, i) => {
@@ -520,13 +738,18 @@ function showVisual(payload) {
 
 function hideVisual() {
   currentVisual = null;
+  basePayload = null;
+  view = null;
+  hover = null;
   const panel = $('visual');
   if (panel) panel.style.display = 'none';
 }
 
 window.addEventListener('resize', () => {
-  if (currentVisual) drawVisual(currentVisual);
+  if (basePayload && view) drawCanvasVisual(basePayload, view);
 });
+
+attachCanvasInteraction();
 
 const TOPIC_INFO = {
   algebra:         { title: 'Algebra', desc: 'Linear equations, exponents and factoring with step-by-step visuals and progress tracking.' },
@@ -561,7 +784,6 @@ document.querySelectorAll('#topicRow button').forEach(btn => {
   });
 });
 
-const $ = (id) => document.getElementById(id);
 
 document.querySelectorAll('.difficulty button').forEach(btn => {
   btn.addEventListener('click', () => {
@@ -576,19 +798,27 @@ $('hintBtn').addEventListener('click', async () => {
   if (!current || busy) return;
   $('hintBtn').disabled = true;
   $('hint').innerHTML = '<span class="spinner"></span> Thinking…';
+  const payload = {
+    prompt: current.prompt,
+    hint: current.hint,
+    topic: current.topic,
+    difficulty: current.difficulty
+  };
   try {
-    const res = await fetch('/api/hint', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        prompt: current.prompt,
-        hint: current.hint,
-        topic: current.topic,
-        difficulty: current.difficulty
-      })
+    const stream = await streamLLM('/api/hint/stream', payload, (txt) => {
+      $('hint').textContent = txt;
     });
-    const data = await res.json();
-    setMath($('hint'), data.hint);
+    if (stream.ok) {
+      setMath($('hint'), stream.text);
+    } else {
+      const res = await fetch('/api/hint', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+      setMath($('hint'), data.hint);
+    }
   } catch {
     setMath($('hint'), current.hint || '');
   } finally { $('hintBtn').disabled = false; }
@@ -599,14 +829,22 @@ $('explainBtn').addEventListener('click', async () => {
   $('explainBtn').disabled = true;
   $('explanation').innerHTML = '<span class="spinner"></span> Nanbeige4.3-3B is thinking… (offline)';
   $('explanation').style.display = 'block';
+  const payload = { prompt: current.prompt, correct_answer: current.answer };
   try {
-    const res = await fetch('/api/explain', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ prompt: current.prompt, correct_answer: current.answer })
+    const stream = await streamLLM('/api/explain/stream', payload, (txt) => {
+      $('explanation').textContent = txt;
     });
-    const data = await res.json();
-    setMath($('explanation'), data.explanation);
+    if (stream.ok) {
+      setMath($('explanation'), stream.text);
+    } else {
+      const res = await fetch('/api/explain', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+      setMath($('explanation'), data.explanation);
+    }
   } catch {
     $('explanation').style.display = 'none';
   } finally { $('explainBtn').disabled = false; }
@@ -737,17 +975,26 @@ async function sendChat() {
   $('chatAnswer').style.display = 'none';
   $('chatNote').textContent = '';
   try {
-    const res = await fetch('/api/llm/chat', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ prompt })
+    const stream = await streamLLM('/api/llm/chat/stream', { prompt }, (txt) => {
+      $('chatAnswer').textContent = txt;
+      $('chatAnswer').style.display = 'block';
     });
-    const data = await res.json();
-    setMath($('chatAnswer'), data.answer || data.error || 'No answer received.');
-    $('chatAnswer').style.display = 'block';
-    if (data.source === 'fallback') {
-      modelAvailable = false;
-      $('chatNote').textContent = 'Offline model unavailable — check the model file (see setup steps above).';
+    if (stream.ok) {
+      setMath($('chatAnswer'), stream.text);
+      $('chatAnswer').style.display = 'block';
+    } else {
+      const res = await fetch('/api/llm/chat', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ prompt })
+      });
+      const data = await res.json();
+      setMath($('chatAnswer'), data.answer || data.error || 'No answer received.');
+      $('chatAnswer').style.display = 'block';
+      if (data.source === 'fallback') {
+        modelAvailable = false;
+        $('chatNote').textContent = 'Offline model unavailable — check the model file (see setup steps above).';
+      }
     }
   } catch {
     $('chatAnswer').textContent = 'Network error — try again';

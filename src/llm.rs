@@ -46,12 +46,27 @@ enum WorkerOutput {
     Result(Option<String>),
 }
 
+/// One streamed chunk from a chat generation. `<think>` blocks are already
+/// stripped by the worker, so subscribers only ever see answer text.
+#[derive(Debug, Clone)]
+pub enum Chunk {
+    /// A piece of answer text (one or more decoded tokens).
+    Text(String),
+    /// Generation finished; `true` if any text was produced.
+    Done(bool),
+}
+
 /// Worker thread control messages.
 enum WorkerInput {
     Chat {
         system: String,
         user: String,
         reply_tx: mpsc::Sender<Option<String>>,
+    },
+    ChatStream {
+        system: String,
+        user: String,
+        chunk_tx: mpsc::Sender<Chunk>,
     },
     Shutdown,
 }
@@ -169,6 +184,58 @@ impl LlmClient {
         result
     }
 
+    /// Stream a chat completion token-by-token. Returns a `tokio::sync::mpsc`
+    /// receiver of [`Chunk`]s, or `None` immediately if the worker is gone.
+    /// Chunks are buffered until the model is ready (same wait as `chat`).
+    pub fn chat_stream(&self, system: &str, user: &str) -> Option<tokio::sync::mpsc::Receiver<Chunk>> {
+        let tx = self.tx.clone()?;
+        let ready = Arc::clone(&self.ready);
+        let system = system.to_string();
+        let user = user.to_string();
+
+        let (tok_tx, tok_rx) = tokio::sync::mpsc::channel::<Chunk>(64);
+        std::thread::Builder::new()
+            .name("llm-stream".to_string())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                // Wait up to 3 minutes for the model to finish loading.
+                for _ in 0..1800 {
+                    if ready.get().is_some() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                if ready.get().is_none() {
+                    let _ = tok_tx.blocking_send(Chunk::Done(false));
+                    return;
+                }
+                let (chunk_tx, chunk_rx) = mpsc::channel::<Chunk>();
+                if tx
+                    .send(WorkerInput::ChatStream {
+                        system,
+                        user,
+                        chunk_tx,
+                    })
+                    .is_err()
+                {
+                    let _ = tok_tx.blocking_send(Chunk::Done(false));
+                    return;
+                }
+                // Forward worker chunks into the async receiver.
+                while let Ok(chunk) = chunk_rx.recv() {
+                    let done = matches!(chunk, Chunk::Done(_));
+                    if tok_tx.blocking_send(chunk).is_err() {
+                        break; // consumer (SSE connection) dropped
+                    }
+                    if done {
+                        break;
+                    }
+                }
+            })
+            .ok();
+        Some(tok_rx)
+    }
+
     /// Ask the model to generate a question with an integer answer.
     /// Falls back to `None` if the model is unavailable or the reply can't be
     /// parsed as valid JSON with a usable integer answer.
@@ -234,6 +301,45 @@ text (4-8 short lines). Use the given correct answer as the final result.";
         } else {
             Some(trimmed)
         }
+    }
+
+    /// Streaming free-form chat (same prompt as `chat_prompt`).
+    pub fn chat_stream_prompt(&self, prompt: &str) -> Option<tokio::sync::mpsc::Receiver<Chunk>> {
+        const SYSTEM: &str = "\
+You are a friendly, helpful tutor inside a math practice app. \
+Answer the student's question clearly and concisely in plain text. \
+Keep it under 120 words. If the question is about math, show the key \
+steps briefly. Never output hidden reasoning or <think> tags.";
+        self.chat_stream(SYSTEM, prompt)
+    }
+
+    /// Streaming explanation (same prompt as `explain`).
+    pub fn explain_stream(
+        &self,
+        prompt: &str,
+        correct_answer: i64,
+    ) -> Option<tokio::sync::mpsc::Receiver<Chunk>> {
+        const SYSTEM: &str = "\
+You are a friendly math tutor. Explain the solution step by step in plain \
+text (4-8 short lines). Use the given correct answer as the final result.";
+        let user = format!("Question: {prompt}. The correct answer is {correct_answer}.");
+        self.chat_stream(SYSTEM, &user)
+    }
+
+    /// Streaming hint (same prompt as `hint`).
+    pub fn hint_stream(
+        &self,
+        prompt: &str,
+        topic: Option<Topic>,
+        difficulty: Option<Difficulty>,
+    ) -> Option<tokio::sync::mpsc::Receiver<Chunk>> {
+        const SYSTEM: &str = "\
+You are a friendly math tutor. Give a short hint (1-3 sentences) that guides \
+the student toward the solution method without revealing the answer.";
+        let topic_str = topic.map(Self::topic_name).unwrap_or("math");
+        let diff_str = difficulty.map(Self::difficulty_name).unwrap_or("medium");
+        let user = format!("Topic: {topic_str}, difficulty: {diff_str}. Question: {prompt}");
+        self.chat_stream(SYSTEM, &user)
     }
 
     /// Free-form chat: answer any question the student asks.
@@ -323,6 +429,13 @@ fn worker_loop(model_path: String, rx: mpsc::Receiver<WorkerInput>, ready: Arc<O
             } => {
                 let reply = run_chat(&model, &backend, &system, &user);
                 let _ = reply_tx.send(reply);
+            }
+            WorkerInput::ChatStream {
+                system,
+                user,
+                chunk_tx,
+            } => {
+                run_chat_stream(&model, &backend, &system, &user, &chunk_tx);
             }
         }
     }
@@ -419,6 +532,208 @@ fn run_chat(
     }
 }
 
+/// Streaming variant of [`run_chat`]: identical generation setup, but each
+/// decoded token is forwarded to `chunk_tx` as soon as it forms a complete
+/// piece of answer text. `<think>…</think>` blocks are stripped incrementally
+/// (output is held back while inside an unterminated think block), so
+/// subscribers only ever see the final answer.
+fn run_chat_stream(
+    model: &LlamaModel,
+    backend: &LlamaBackend,
+    system: &str,
+    user: &str,
+    chunk_tx: &mpsc::Sender<Chunk>,
+) {
+    // Fresh context per request, same rationale as run_chat.
+    let ctx_params = LlamaContextParams::default().with_n_ctx(std::num::NonZeroU32::new(4096));
+    let mut ctx = match model.new_context(backend, ctx_params) {
+        Ok(c) => c,
+        Err(_) => {
+            let _ = chunk_tx.send(Chunk::Done(false));
+            return;
+        }
+    };
+
+    let tmpl = match model.chat_template(None) {
+        Ok(t) => t,
+        Err(_) => {
+            let _ = chunk_tx.send(Chunk::Done(false));
+            return;
+        }
+    };
+    let msgs = match (
+        LlamaChatMessage::new("system".into(), system.to_string()),
+        LlamaChatMessage::new("user".into(), user.to_string()),
+    ) {
+        (Ok(a), Ok(b)) => [a, b],
+        _ => {
+            let _ = chunk_tx.send(Chunk::Done(false));
+            return;
+        }
+    };
+    let formatted = match model.apply_chat_template(&tmpl, &msgs, true) {
+        Ok(f) => f,
+        Err(_) => {
+            let _ = chunk_tx.send(Chunk::Done(false));
+            return;
+        }
+    };
+
+    let vocab = model.vocab();
+    let tokens = vocab.tokenize(formatted.as_bytes(), true, false);
+    if tokens.is_empty() {
+        let _ = chunk_tx.send(Chunk::Done(false));
+        return;
+    }
+
+    // Same sampler settings as run_chat for consistent answers.
+    let mut sampler = LlamaSampler::chain_simple([
+        LlamaSampler::temp(0.7),
+        LlamaSampler::top_k(40),
+        LlamaSampler::top_p(0.95, 1),
+        LlamaSampler::dist(42),
+    ]);
+
+    const MAX_NEW_TOKENS: i32 = 512;
+    let mut batch = LlamaBatch::new(tokens.len() + MAX_NEW_TOKENS as usize + 8, 1);
+    if batch.add_sequence(&tokens, 0, false).is_err() || ctx.decode(&mut batch).is_err() {
+        let _ = chunk_tx.send(Chunk::Done(false));
+        return;
+    }
+
+    let mut out: Vec<u8> = Vec::new();
+    let mut state = StreamThinkState::default();
+    let mut any_text = false;
+    let mut pos = tokens.len() as i32;
+    for _ in 0..MAX_NEW_TOKENS {
+        let tok = sampler.sample(&ctx, batch.n_tokens() - 1);
+        if vocab.is_eog(tok) {
+            break;
+        }
+
+        vocab.token_to_piece_into(tok, &mut out, true, None);
+
+        // Stop as soon as a special-token marker appears (same as run_chat).
+        if out.windows(2).any(|w| w == b"<|") {
+            if let Some(m) = out.iter().rposition(|&b| b == b'<') {
+                if out[m..].starts_with(b"<|") {
+                    out.truncate(m);
+                }
+            }
+            break;
+        }
+
+        if flush_stream(&mut out, &mut state, chunk_tx) {
+            any_text = true;
+        }
+        batch.clear();
+        if batch.add(tok, pos, &[0], true).is_err() {
+            eprintln!("[llm] stream batch.add failed at pos {pos}");
+            break;
+        }
+        if ctx.decode(&mut batch).is_err() {
+            eprintln!("[llm] stream decode failed at pos {pos}");
+            break;
+        }
+        pos += 1;
+    }
+
+    // Final flush: whatever is still buffered is answer text (minus a trailing
+    // partial delimiter or incomplete UTF-8 sequence).
+    if flush_stream(&mut out, &mut state, chunk_tx) {
+        any_text = true;
+    }
+    if let Some(text) = String::from_utf8(out).ok() {
+        send_answer(text.as_bytes(), chunk_tx);
+    }
+
+    let _ = chunk_tx.send(Chunk::Done(any_text));
+}
+
+/// Incremental `<think>`-block state for [`flush_stream`].
+#[derive(Default)]
+struct StreamThinkState {
+    /// True while inside an unterminated `<think>` block: text is withheld.
+    in_think: bool,
+}
+
+const THINK_OPEN: &[u8] = b"<think>";
+const THINK_CLOSE: &[u8] = b"</think>";
+
+/// Emit answer text from `out` incrementally.
+///
+/// Consumes and removes from `out` every byte that is definitely answer text,
+/// while holding back: everything inside an unterminated think block, a
+/// trailing partial `<think>` or `</think>` delimiter, and any incomplete
+/// trailing UTF-8 sequence. Returns `true` if any text was sent.
+fn flush_stream(out: &mut Vec<u8>, state: &mut StreamThinkState, chunk_tx: &mpsc::Sender<Chunk>) -> bool {
+    if state.in_think {
+        if let Some(pos) = find_sub(&out[..], THINK_CLOSE) {
+            out.drain(..pos + THINK_CLOSE.len());
+            state.in_think = false;
+            // After leaving the think block, rescan: the remaining text may
+            // itself contain answer plus more tags.
+            return flush_stream(out, state, chunk_tx);
+        }
+        // Still thinking: hold everything except a viable partial close tag
+        // at the very tail (keep it only while it could still complete).
+        let cut = partial_prefix_len(tail_of(&out[..], THINK_CLOSE), THINK_CLOSE);
+        out.drain(..cut);
+        return false;
+    }
+
+    // Not in a think block: find a complete "<think>" opener.
+    if let Some(pos) = find_sub(&out[..], THINK_OPEN) {
+        let before = out[..pos].to_vec();
+        out.drain(..pos + THINK_OPEN.len());
+        state.in_think = true;
+        let sent = send_answer(&before, chunk_tx);
+        return sent || flush_stream(out, state, chunk_tx);
+    }
+
+    // No complete opener: hold back a trailing partial "<think>" if any.
+    let cut = partial_prefix_len(tail_of(&out[..], THINK_OPEN), THINK_OPEN);
+    let head = &out[..out.len() - cut];
+
+    // Cut back to the last valid UTF-8 boundary so we never split a char.
+    let mut text_end = head.len();
+    while text_end > 0 && std::str::from_utf8(&head[..text_end]).is_err() {
+        text_end -= 1;
+    }
+    let text: Vec<u8> = out.drain(..text_end).collect();
+    send_answer(&text, chunk_tx)
+}
+
+/// Send `bytes` as an answer chunk (skipping blank/whitespace-only runs).
+/// Returns `true` if anything was sent.
+fn send_answer(bytes: &[u8], chunk_tx: &mpsc::Sender<Chunk>) -> bool {
+    if bytes.is_empty() || bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return false;
+    }
+    let _ = chunk_tx.send(Chunk::Text(String::from_utf8_lossy(bytes).to_string()));
+    true
+}
+
+/// Byte index of the first occurrence of `needle` in `hay`.
+fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.len() > hay.len() {
+        return None;
+    }
+    (0..=hay.len() - needle.len()).find(|&i| &hay[i..i + needle.len()] == needle)
+}
+
+/// The last `needle.len() - 1` bytes of `hay` (or all of it if shorter) —
+/// the region where a partial delimiter match could live.
+fn tail_of<'a>(hay: &'a [u8], needle: &[u8]) -> &'a [u8] {
+    &hay[hay.len().saturating_sub(needle.len() - 1)..]
+}
+
+/// Length of the longest prefix of `haystack` that is a proper prefix of
+/// `needle` (i.e. bytes to hold back in case the needle continues).
+fn partial_prefix_len(haystack: &[u8], needle: &[u8]) -> usize {
+    let max = haystack.len().min(needle.len() - 1);
+    (1..=max).rev().find(|&n| needle.starts_with(&haystack[..n])).unwrap_or(0)
+}
 /// Extract the first `{...}` JSON object from a model reply, tolerating
 /// code fences or extra prose around it.
 fn extract_json_object(text: &str) -> Option<String> {
