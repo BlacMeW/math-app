@@ -60,11 +60,10 @@ impl Db {
         .await?;
         // Idempotent migration: older databases lack the topic column.
         // Ignore the duplicate-column error so restarts are safe.
-        if let Err(e) = sqlx::query(
-            "ALTER TABLE attempts ADD COLUMN topic TEXT NOT NULL DEFAULT 'algebra'",
-        )
-        .execute(&pool)
-        .await
+        if let Err(e) =
+            sqlx::query("ALTER TABLE attempts ADD COLUMN topic TEXT NOT NULL DEFAULT 'algebra'")
+                .execute(&pool)
+                .await
         {
             let msg = e.to_string();
             if !msg.contains("duplicate column") {
@@ -98,10 +97,11 @@ impl Db {
     }
 
     pub async fn stats(&self) -> Result<Stats, sqlx::Error> {
-        let (total, correct) =
-            sqlx::query_as::<_, (i64, i64)>("SELECT COUNT(*), COALESCE(SUM(correct), 0) FROM attempts")
-                .fetch_one(&self.0)
-                .await?;
+        let (total, correct) = sqlx::query_as::<_, (i64, i64)>(
+            "SELECT COUNT(*), COALESCE(SUM(correct), 0) FROM attempts",
+        )
+        .fetch_one(&self.0)
+        .await?;
 
         let diff_rows = sqlx::query_as::<_, (String, i64, i64)>(
             "SELECT difficulty, COUNT(*), COALESCE(SUM(correct), 0)
@@ -110,12 +110,13 @@ impl Db {
         .fetch_all(&self.0)
         .await?;
 
-        let recent_rows = sqlx::query_as::<_, (i64, String, String, String, i64, i64, i64, String)>(
-            "SELECT id, difficulty, topic, prompt, answer, given, correct, created_at
+        let recent_rows =
+            sqlx::query_as::<_, (i64, String, String, String, i64, i64, i64, String)>(
+                "SELECT id, difficulty, topic, prompt, answer, given, correct, created_at
              FROM attempts ORDER BY id DESC LIMIT 10",
-        )
-        .fetch_all(&self.0)
-        .await?;
+            )
+            .fetch_all(&self.0)
+            .await?;
 
         let total = total as u64;
         let correct = correct as u64;
@@ -135,15 +136,17 @@ impl Db {
             recent: recent_rows
                 .into_iter()
                 .map(
-                    |(id, difficulty, topic, prompt, answer, given, correct, created_at)| AttemptRow {
-                        answer,
-                        correct: correct != 0,
-                        created_at,
-                        given,
-                        id,
-                        difficulty,
-                        topic,
-                        prompt,
+                    |(id, difficulty, topic, prompt, answer, given, correct, created_at)| {
+                        AttemptRow {
+                            answer,
+                            correct: correct != 0,
+                            created_at,
+                            given,
+                            id,
+                            difficulty,
+                            topic,
+                            prompt,
+                        }
                     },
                 )
                 .collect(),

@@ -3,77 +3,161 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Math Practice</title>
+<title>Engineering Maths</title>
 <style>
   :root {
-    --bg: #0f172a; --card: #1e293b; --accent: #38bdf8;
-    --ok: #34d399; --bad: #f87171; --text: #e2e8f0; --muted: #94a3b8;
+    --bg: #0b1220; --panel: #0d1526; --card: #0f1a2b; --card-2: #111c2e;
+    --border: #223047; --border-soft: #1c2a40;
+    --accent: #38bdf8; --ok: #34d399; --bad: #f87171; --amber: #fbbf24;
+    --text: #e2e8f0; --muted: #94a3b8; --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
   body {
     font-family: system-ui, -apple-system, sans-serif;
     background: var(--bg); color: var(--text);
-    min-height: 100vh; display: flex; flex-direction: column; align-items: center;
-    padding: 2rem 1rem;
   }
-  h1 { font-size: 1.6rem; margin-bottom: .25rem; }
-  .subtitle { color: var(--muted); margin-bottom: 1.5rem; }
+
+  /* ---------- shell: sidebar + main ---------- */
+  .shell { display: flex; min-height: 100vh; }
+  .sidebar {
+    width: 264px; flex-shrink: 0; display: flex; flex-direction: column;
+    background: var(--panel); border-right: 1px solid var(--border-soft);
+    padding: 26px 18px; gap: 8px;
+    position: sticky; top: 0; height: 100vh; overflow-y: auto;
+  }
+  .brand { padding: 0 8px 18px; border-bottom: 1px solid var(--border-soft); margin-bottom: 14px; }
+  .brand .title { font-size: 1.15rem; font-weight: 800; color: var(--accent); }
+  .brand .sub { font-size: .8rem; color: var(--muted); margin-top: 2px; }
+
+  /* topic nav (screenshot bullet list) */
+  .topics { display: flex; flex-direction: column; gap: 4px; }
+  .topics button {
+    display: flex; align-items: center; gap: 10px; width: 100%;
+    padding: 9px 12px; border-radius: 10px; border: 1px solid transparent;
+    background: transparent; color: var(--muted); cursor: pointer;
+    font-size: .92rem; text-align: left; transition: background .15s, color .15s;
+  }
+  .topics button::before {
+    content: ""; width: 7px; height: 7px; border-radius: 50%;
+    background: #475569; flex-shrink: 0; transition: background .15s;
+  }
+  .topics button:hover { color: var(--text); background: rgba(56,189,248,.06); }
+  .topics button.active {
+    color: var(--text); background: rgba(56,189,248,.09);
+    border-color: rgba(56,189,248,.35); font-weight: 600;
+  }
+  .topics button.active::before { background: var(--accent); }
+
+  .side-label {
+    font-size: .68rem; text-transform: uppercase; letter-spacing: .12em;
+    color: var(--muted); margin: 18px 8px 6px;
+  }
+  .sidebar .spacer { flex: 1; }
+  .engine-box {
+    border: 1px solid var(--border-soft); border-radius: 12px;
+    padding: 12px 14px; font-size: .74rem; line-height: 1.55; color: var(--muted);
+    background: rgba(17,28,46,.5);
+  }
+
+  /* ---------- main ---------- */
+  .main { flex: 1; padding: 34px 40px 48px; min-width: 0; }
+  .page-head { display: flex; align-items: flex-start; gap: 16px; margin-bottom: 24px; }
+  .page-head .titles { flex: 1; }
+  .page-head h1 { font-size: 1.9rem; font-weight: 800; letter-spacing: .01em; }
+  .page-head .desc { color: var(--muted); margin-top: 6px; font-size: .95rem; }
+  .badge-pill {
+    font-family: var(--mono); font-size: .74rem; color: var(--accent);
+    border: 1px solid rgba(56,189,248,.4); border-radius: 999px;
+    padding: 6px 14px; white-space: nowrap; background: rgba(56,189,248,.05);
+    margin-top: 6px;
+  }
+
   .card {
-    background: var(--card); border-radius: 16px; padding: 1.5rem;
-    width: 100%; max-width: 480px; margin-bottom: 1rem;
-    box-shadow: 0 10px 30px rgba(0,0,0,.35);
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 16px; padding: 22px; margin-bottom: 20px;
   }
-  .difficulty { display: flex; gap: .5rem; margin-bottom: 1rem; }
+  .section-header {
+    font-size: .72rem; font-weight: 700; text-transform: uppercase;
+    letter-spacing: .16em; color: var(--muted); margin-bottom: 16px;
+  }
+
+  /* difficulty segmented control */
+  .difficulty { display: inline-flex; gap: 6px; margin-bottom: 18px;
+    background: var(--card-2); border: 1px solid var(--border-soft);
+    border-radius: 999px; padding: 4px; }
   .difficulty button {
-    flex: 1; padding: .5rem; border-radius: 8px; border: 1px solid #334155;
-    background: transparent; color: var(--muted); cursor: pointer; font-size: .9rem;
+    padding: 6px 18px; border-radius: 999px; border: none;
+    background: transparent; color: var(--muted); cursor: pointer; font-size: .85rem;
   }
-  .difficulty button.active { background: var(--accent); color: #0f172a; border-color: var(--accent); font-weight: 600; }
+  .difficulty button.active { background: var(--accent); color: #0b1220; font-weight: 700; }
+
   .equation {
-    font-size: 2.2rem; text-align: center; margin: 1.25rem 0; font-weight: 700;
-    letter-spacing: .03em;
+    font-size: 2.1rem; text-align: center; margin: 1.1rem 0; font-weight: 700;
+    letter-spacing: .03em; transition: opacity .2s, filter .2s;
   }
-  input[type=number] {
-    width: 100%; padding: .75rem; font-size: 1.2rem; border-radius: 10px;
-    border: 1px solid #334155; background: #0f172a; color: var(--text); text-align: center;
+  .equation.dim { opacity: .35; filter: blur(1px); }
+
+  input[type=number], textarea#chatInput {
+    width: 100%; padding: .75rem; font-size: 1.15rem; border-radius: 10px;
+    border: 1px solid var(--border); background: #0b1220; color: var(--text);
+    transition: border-color .15s, box-shadow .15s;
   }
+  input[type=number] { text-align: center; }
+  input[type=number]:focus, textarea#chatInput:focus {
+    outline: none; border-color: var(--accent);
+    box-shadow: 0 0 0 3px rgba(56,189,248,.22);
+  }
+  input[type=number].shake { animation: shake .35s; border-color: var(--bad); }
+  @keyframes shake {
+    0%,100% { transform: translateX(0); }
+    20% { transform: translateX(-6px); } 40% { transform: translateX(6px); }
+    60% { transform: translateX(-4px); } 80% { transform: translateX(4px); }
+  }
+
   .actions { display: flex; gap: .5rem; margin-top: 1rem; }
   button.primary {
     flex: 1; padding: .75rem; border: none; border-radius: 10px;
-    background: var(--accent); color: #0f172a; font-size: 1rem; font-weight: 700; cursor: pointer;
+    background: var(--accent); color: #0b1220; font-size: 1rem; font-weight: 700; cursor: pointer;
   }
+  button.primary:hover { background: #5cc9f9; }
   button.ghost {
-    padding: .75rem 1rem; border: 1px solid #334155; border-radius: 10px;
+    padding: .75rem 1.1rem; border: 1px solid var(--border); border-radius: 10px;
     background: transparent; color: var(--muted); cursor: pointer;
   }
-  .feedback { text-align: center; margin-top: 1rem; font-weight: 700; min-height: 1.5rem; font-size: 1.1rem; }
+  button.ghost:hover { color: var(--text); border-color: var(--accent); }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+
+  .feedback { text-align: center; margin-top: 1rem; font-weight: 700; min-height: 1.5rem; font-size: 1.05rem; }
   .feedback.ok { color: var(--ok); } .feedback.bad { color: var(--bad); }
   .hint { color: var(--muted); text-align: center; margin-top: .5rem; font-size: .9rem; white-space: pre-wrap; }
-  table { width: 100%; border-collapse: collapse; font-size: .85rem; }
-  th, td { padding: .4rem .5rem; text-align: left; border-bottom: 1px solid #334155; }
-  th { color: var(--muted); font-weight: 500; }
-  .ok-text { color: var(--ok); } .bad-text { color: var(--bad); }
-  .stats-row { display: flex; gap: 1rem; margin-bottom: 1rem; }
-  .stat { flex: 1; text-align: center; }
-  .stat .num { font-size: 1.6rem; font-weight: 800; color: var(--accent); }
-  .stat .label { font-size: .75rem; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
-  h2 { font-size: 1rem; margin-bottom: .75rem; color: var(--muted); }
   .explanation {
     color: var(--text); text-align: left; margin-top: 1rem; font-size: .9rem;
-    background: #0f172a; border: 1px solid #334155; border-radius: 10px;
+    background: #0b1220; border: 1px solid var(--border); border-radius: 10px;
     padding: .75rem 1rem; white-space: pre-wrap; display: none;
   }
-  .ai-row { display: flex; align-items: center; gap: .75rem; font-size: .9rem; color: var(--muted); }
-  .switch { display: flex; align-items: center; gap: .5rem; cursor: pointer; }
-  .switch input { accent-color: var(--accent); width: 1rem; height: 1rem; cursor: pointer; }
-  .source-badge {
-    margin-left: auto; font-size: .7rem; text-transform: uppercase; letter-spacing: .05em;
-    border: 1px solid #334155; border-radius: 999px; padding: .15rem .5rem; color: var(--muted);
-  }
-  .source-badge.llm { color: var(--ok); border-color: var(--ok); }
-  .source-badge.fallback { color: var(--bad); border-color: var(--bad); }
 
-  /* loading / thinking states */
+  /* stat cards row */
+  .stats-row { display: flex; gap: 16px; }
+  .stat {
+    flex: 1; text-align: left; background: var(--card-2);
+    border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px;
+  }
+  .stat .num { font-family: var(--mono); font-size: 1.55rem; font-weight: 700; }
+  .stat.s-white .num { color: #f1f5f9; }
+  .stat.s-cyan .num { color: var(--accent); }
+  .stat.s-green .num { color: var(--ok); }
+  .stat.s-amber .num { color: var(--amber); }
+  .stat .label { font-size: .7rem; color: var(--muted); text-transform: uppercase; letter-spacing: .08em; margin-top: 4px; }
+
+  h2 { font-size: .95rem; margin-bottom: .75rem; color: var(--muted); }
+
+  table { width: 100%; border-collapse: collapse; font-size: .85rem; }
+  th, td { padding: .45rem .55rem; text-align: left; border-bottom: 1px solid var(--border-soft); }
+  th { color: var(--muted); font-weight: 500; }
+  .ok-text { color: var(--ok); } .bad-text { color: var(--bad); }
+
+  /* loading / thinking */
   .spinner {
     display: inline-block; width: 1em; height: 1em; vertical-align: -.15em;
     border: 2px solid rgba(56,189,248,.25); border-top-color: var(--accent);
@@ -84,42 +168,23 @@
     display: flex; align-items: center; justify-content: center; gap: .5rem;
     color: var(--accent); font-size: .9rem; margin: .5rem 0 0; min-height: 1.4rem;
   }
-  .equation.dim { opacity: .35; filter: blur(1px); transition: opacity .2s, filter .2s; }
-  .equation { transition: opacity .2s, filter .2s; }
 
-  /* answer input polish */
-  input[type=number] {
-    transition: border-color .15s, box-shadow .15s;
-  }
-  input[type=number]:focus {
-    outline: none; border-color: var(--accent);
-    box-shadow: 0 0 0 3px rgba(56,189,248,.25);
-  }
-  input[type=number].shake { animation: shake .35s; border-color: var(--bad); }
-  @keyframes shake {
-    0%,100% { transform: translateX(0); }
-    20% { transform: translateX(-6px); } 40% { transform: translateX(6px); }
-    60% { transform: translateX(-4px); } 80% { transform: translateX(4px); }
-  }
-  button:disabled { opacity: .5; cursor: not-allowed; }
-
-  /* chat (Ask AI anything) */
-  textarea#chatInput {
-    width: 100%; padding: .75rem; font-size: 1rem; border-radius: 10px;
-    border: 1px solid #334155; background: #0f172a; color: var(--text);
-    resize: vertical; font-family: inherit; transition: border-color .15s, box-shadow .15s;
-  }
-  textarea#chatInput:focus {
-    outline: none; border-color: var(--accent);
-    box-shadow: 0 0 0 3px rgba(56,189,248,.25);
-  }
+  /* chat */
+  textarea#chatInput { font-size: 1rem; resize: vertical; font-family: inherit; }
   .chat-answer {
     color: var(--text); margin-top: .75rem; font-size: .9rem;
-    background: #0f172a; border: 1px solid #334155; border-radius: 10px;
+    background: #0b1220; border: 1px solid var(--border); border-radius: 10px;
     padding: .75rem 1rem; white-space: pre-wrap; display: none;
   }
+  .source-badge {
+    margin-left: auto; font-size: .7rem; text-transform: uppercase; letter-spacing: .05em;
+    border: 1px solid var(--border); border-radius: 999px; padding: .15rem .5rem; color: var(--muted);
+  }
+  .source-badge.llm { color: var(--ok); border-color: var(--ok); }
+  .source-badge.fallback { color: var(--bad); border-color: var(--bad); }
 
-  .model-banner { display: none; border-radius: 12px; padding: 14px 16px; margin-bottom: 14px;
+  /* model banner */
+  .model-banner { display: none; border-radius: 12px; padding: 14px 16px; margin-bottom: 16px;
     font-size: 14px; line-height: 1.55; border: 1px solid transparent; position: relative; }
   .model-banner.show { display: block; }
   .model-banner.warn { background: rgba(248,113,113,.08); border-color: rgba(248,113,113,.45); }
@@ -133,91 +198,149 @@
   .model-banner .dismiss { position: absolute; top: 8px; right: 10px; background: none; border: none;
     color: var(--muted); font-size: 16px; cursor: pointer; padding: 2px 6px; }
   .model-banner .dismiss:hover { color: #e2e8f0; }
-  .ai-note { color: var(--muted); font-size: 12px; margin-top: 6px; display: none; }
-  .ai-note.show { display: block; }
+
+  /* visualization panel */
+  .visual { margin-top: 4px; }
+  .visual .canvas-wrap {
+    background: #0a1120; border: 1px solid var(--border-soft);
+    border-radius: 12px; padding: 10px;
+  }
+  .visual canvas { width: 100%; height: 300px; display: block; border-radius: 8px; }
+  .visual img#plotImg { width: 100%; display: none; border-radius: 8px; }
+  .visual .steps { margin-top: 14px; display: flex; flex-direction: column; gap: 8px; }
+  .visual .steps .step {
+    font-size: .9rem; color: var(--text); background: var(--card-2);
+    border: 1px solid var(--border-soft); border-radius: 10px; padding: 9px 14px;
+  }
+  .visual .steps .step .num { color: var(--accent); font-weight: 700; margin-right: 6px; }
+
+  @media (max-width: 860px) {
+    .shell { flex-direction: column; }
+    .sidebar { width: 100%; height: auto; position: static; border-right: none; border-bottom: 1px solid var(--border-soft); }
+    .topics { flex-direction: row; flex-wrap: wrap; }
+    .main { padding: 24px 18px 40px; }
+    .stats-row { flex-wrap: wrap; }
+    .stat { min-width: 40%; }
+  }
 </style>
 <link rel="stylesheet" href="/katex/katex.min.css?v=2">
 </head>
 <body>
-  <h1>Math Practice</h1>
-  <p class="subtitle">Algebra and calculus practice with progress tracking</p>
+<div class="shell">
 
-  <div class="model-banner warn" id="modelBanner">
-    <button class="dismiss" id="modelBannerDismiss" title="Dismiss">✕</button>
-    <b>⚠ Nanbeige4.3-3B model not found</b>
-    Offline AI is disabled until you add the model file:
-    <ol>
-      <li>Download the <b>Q4_K_M</b> GGUF (~2.6 GB) from
-        <a href="https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF" target="_blank" rel="noopener">huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF</a></li>
-      <li>Save it as <code>models/nanbeige4.3-3b-q4_k_m.gguf</code> in the app folder<br>
-        (or set <code>NANBEIGE_MODEL_PATH</code> to the file's location)</li>
-      <li>Restart the app (<code>cargo run</code>) and refresh this page</li>
-    </ol>
-  </div>
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="title">Engineering Maths</div>
+      <div class="sub">by Thura</div>
+    </div>
 
-  <div class="card">
-    <div class="difficulty" id="topicRow">
+    <div class="topics" id="topicRow">
       <button data-t="algebra" class="active">Algebra</button>
       <button data-t="derivatives">Derivatives</button>
       <button data-t="limits">Limits</button>
       <button data-t="integrals">Integrals</button>
+      <button data-t="linear_algebra">Linear Algebra</button>
+      <button data-t="vectors">Vectors</button>
+      <button data-t="sequences">Sequences</button>
+      <button data-t="optimization">Optimization</button>
+      <button data-t="probability">Probability</button>
+      <button data-t="systems">Systems</button>
+      <button data-t="trig">Trig</button>
+      <button data-t="polynomials">Polynomials</button>
     </div>
-    <div class="difficulty">
-      <button data-d="easy" class="active">Easy</button>
-      <button data-d="medium">Medium</button>
-      <button data-d="hard">Hard</button>
-    </div>
-    <div class="equation" id="equation">Press Check answer to start</div>
-    <div class="thinking" id="thinking" style="display:none">
-      <span class="spinner"></span><span id="thinkingText">Loading question…</span>
-    </div>
-    <input type="number" id="answer" placeholder="Type your answer (press Enter)" inputmode="numeric" autocomplete="off">
-    <div class="actions">
-      <button class="ghost" id="hintBtn">Hint</button>
-      <button class="ghost" id="explainBtn" disabled>Explain</button>
-      <button class="primary" id="submitBtn">Check answer</button>
-    </div>
-    <div class="feedback" id="feedback"></div>
-    <div class="hint" id="hint"></div>
-    <div class="explanation" id="explanation"></div>
-  </div>
 
-  <div class="card">
-    <div class="ai-row">
-      <label class="switch">
-        <input type="checkbox" id="aiToggle">
-        <span>AI-generated questions (Nanbeige4.3-3B, offline)</span>
-      </label>
-      <span class="source-badge" id="aiSource"></span>
-    </div>
-    <div class="ai-note" id="aiNote">Model file missing — see setup steps above.</div>
-  </div>
+    <div class="spacer"></div>
 
-  <div class="card">
-    <h2>Ask AI anything</h2>
-    <textarea id="chatInput" rows="3" maxlength="2000" placeholder="Type any question… (Enter to send, Shift+Enter for newline)"></textarea>
-    <div class="actions">
-      <button class="primary" id="chatSendBtn">Send</button>
+    <div class="engine-box">
+      Pure Rust Engine · Zero external runtime deps<br>
+      Native macOS WebKit UI via wry + tao
     </div>
-    <div class="thinking" id="chatThinking" style="display:none">
-      <span class="spinner"></span><span>Nanbeige4.3-3B is thinking… (offline)</span>
-    </div>
-    <div class="chat-answer" id="chatAnswer"></div>
-    <div class="hint" id="chatNote"></div>
-  </div>
+  </aside>
 
-  <div class="card">
-    <h2>Your progress</h2>
-    <div class="stats-row">
-      <div class="stat"><div class="num" id="statTotal">0</div><div class="label">Attempted</div></div>
-      <div class="stat"><div class="num" id="statCorrect">0</div><div class="label">Correct</div></div>
-      <div class="stat"><div class="num" id="statAcc">0%</div><div class="label">Accuracy</div></div>
+  <main class="main">
+    <div class="page-head">
+      <div class="titles">
+        <h1>Math Practice</h1>
+        <div class="desc">Algebra, derivatives, limits and integrals with step-by-step visuals and progress tracking.</div>
+      </div>
+      <span class="badge-pill">Computed in Rust</span>
     </div>
-    <table>
-      <thead><tr><th>Question</th><th>Your answer</th><th>Result</th></tr></thead>
-      <tbody id="recent"><tr><td colspan="3" style="color:var(--muted)">No attempts yet</td></tr></tbody>
-    </table>
-  </div>
+
+    <div class="model-banner warn" id="modelBanner">
+      <button class="dismiss" id="modelBannerDismiss" title="Dismiss">✕</button>
+      <b>⚠ Nanbeige4.3-3B model not found</b>
+      Offline AI is disabled until you add the model file:
+      <ol>
+        <li>Download the <b>Q4_K_M</b> GGUF (~2.6 GB) from
+          <a href="https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF" target="_blank" rel="noopener">huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF</a></li>
+        <li>Save it as <code>models/nanbeige4.3-3b-q4_k_m.gguf</code> in the app folder<br>
+          (or set <code>NANBEIGE_MODEL_PATH</code> to the file's location)</li>
+        <li>Restart the app (<code>cargo run</code>) and refresh this page</li>
+      </ol>
+    </div>
+
+    <div class="card">
+      <div class="section-header">Practice &amp; Problem Solving</div>
+      <div class="difficulty">
+        <button data-d="easy" class="active">Easy</button>
+        <button data-d="medium">Medium</button>
+        <button data-d="hard">Hard</button>
+      </div>
+      <div class="equation" id="equation">Press Check answer to start</div>
+      <div class="thinking" id="thinking" style="display:none">
+        <span class="spinner"></span><span id="thinkingText">Loading question…</span>
+      </div>
+      <input type="number" id="answer" placeholder="Type your answer (press Enter)" inputmode="numeric" autocomplete="off">
+      <div class="actions">
+        <button class="ghost" id="hintBtn">Hint</button>
+        <button class="ghost" id="explainBtn" disabled>Explain</button>
+        <button class="primary" id="submitBtn">Check answer</button>
+      </div>
+      <div class="feedback" id="feedback"></div>
+      <div class="hint" id="hint"></div>
+      <div class="explanation" id="explanation"></div>
+    </div>
+
+    <div class="visual" id="visual" style="display:none">
+      <div class="card">
+        <div class="section-header">Function Curve &amp; Step-by-Step Solution</div>
+        <div class="canvas-wrap">
+          <canvas id="graph"></canvas>
+          <img id="plotImg" alt="matplotlib plot" />
+        </div>
+        <div class="steps" id="steps"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-header">Your Progress</div>
+      <div class="stats-row">
+        <div class="stat s-white"><div class="num" id="statTotal">0</div><div class="label">Attempted</div></div>
+        <div class="stat s-cyan"><div class="num" id="statCorrect">0</div><div class="label">Correct</div></div>
+        <div class="stat s-green"><div class="num" id="statAcc">0%</div><div class="label">Accuracy</div></div>
+      </div>
+      <div style="height:16px"></div>
+      <table>
+        <thead><tr><th>Question</th><th>Your answer</th><th>Result</th></tr></thead>
+        <tbody id="recent"><tr><td colspan="3" style="color:var(--muted)">No attempts yet</td></tr></tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <div class="section-header">Ask AI Anything</div>
+      <textarea id="chatInput" rows="3" maxlength="2000" placeholder="Type any question… (Enter to send, Shift+Enter for newline)"></textarea>
+      <div class="actions">
+        <button class="primary" id="chatSendBtn">Send</button>
+      </div>
+      <div class="thinking" id="chatThinking" style="display:none">
+        <span class="spinner"></span><span>Nanbeige4.3-3B is thinking… (offline)</span>
+      </div>
+      <div class="chat-answer" id="chatAnswer"></div>
+      <div class="hint" id="chatNote"></div>
+    </div>
+  </main>
+
+</div>
 
 <script src="/katex/katex.min.js?v=2"></script>
 <script src="/katex/contrib/auto-render.min.js?v=2"></script>
@@ -244,12 +367,196 @@ let current = null;
 let difficulty = 'easy';
 let topic = 'algebra';
 let busy = false;
+let currentVisual = null;
+
+async function drawVisual(payload) {
+  const canvas = $('graph');
+  if (!canvas || !payload || !payload.window) return;
+  const img = $('plotImg');
+
+  // Try server-side matplotlib rendering first; fall back to canvas if unavailable.
+  if (img) {
+    try {
+      const resp = await fetch('/api/plot', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (resp.ok) {
+        const blob = await resp.blob();
+        if (blob.type === 'image/png') {
+          img.src = URL.createObjectURL(blob);
+          img.style.display = 'block';
+          canvas.style.display = 'none';
+          return;
+        }
+      }
+    } catch (e) { /* fall through to canvas */ }
+    img.style.display = 'none';
+    canvas.style.display = 'block';
+  }
+
+  drawCanvasVisual(payload);
+}
+
+function drawCanvasVisual(payload) {
+  const canvas = $('graph');
+  if (!canvas || !payload || !payload.window) return;
+  const w = payload.window;
+  const dpr = window.devicePixelRatio || 1;
+  const cssW = canvas.clientWidth || 600;
+  const cssH = canvas.clientHeight || 300;
+  canvas.width = Math.round(cssW * dpr);
+  canvas.height = Math.round(cssH * dpr);
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cssW, cssH);
+
+  const xMin = w.x_min, xMax = w.x_max, yMin = w.y_min, yMax = w.y_max;
+  const px = (x) => (x - xMin) / (xMax - xMin) * cssW;
+  const py = (y) => cssH - (y - yMin) / (yMax - yMin) * cssH;
+
+  // grid lines
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.10)';
+  for (let gx = Math.ceil(xMin); gx <= xMax; gx += 1) {
+    ctx.beginPath(); ctx.moveTo(px(gx), 0); ctx.lineTo(px(gx), cssH); ctx.stroke();
+  }
+  const yStep = Math.max(1, Math.round((yMax - yMin) / 10));
+  for (let gy = Math.ceil(yMin / yStep) * yStep; gy <= yMax; gy += yStep) {
+    ctx.beginPath(); ctx.moveTo(0, py(gy)); ctx.lineTo(cssW, py(gy)); ctx.stroke();
+  }
+
+  // axes
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.45)';
+  ctx.lineWidth = 1.5;
+  if (yMin <= 0 && yMax >= 0) { ctx.beginPath(); ctx.moveTo(0, py(0)); ctx.lineTo(cssW, py(0)); ctx.stroke(); }
+  if (xMin <= 0 && xMax >= 0) { ctx.beginPath(); ctx.moveTo(px(0), 0); ctx.lineTo(px(0), cssH); ctx.stroke(); }
+
+  // tick labels
+  ctx.fillStyle = 'rgba(148, 163, 184, 0.85)';
+  ctx.font = '10px sans-serif';
+  ctx.textAlign = 'center';
+  for (let gx = Math.ceil(xMin); gx <= xMax; gx += (xMax - xMin) > 16 ? 2 : 1) {
+    if (gx === 0) continue;
+    ctx.fillText(String(gx), px(gx), Math.min(cssH - 3, Math.max(11, py(0) + 12)));
+  }
+  ctx.textAlign = 'left';
+  for (let gy = Math.ceil(yMin / yStep) * yStep; gy <= yMax; gy += yStep) {
+    if (gy === 0) continue;
+    ctx.fillText(String(gy), Math.min(cssW - 20, Math.max(2, px(0) + 4)), py(gy) - 3);
+  }
+
+  // curves (screenshot palette: cyan curve, translucent fill, amber accents)
+  const curves = payload.curves || [];
+  for (const curve of curves) {
+    const N = 200;
+    const pts = [];
+    for (let i = 0; i <= N; i++) {
+      const x = xMin + (xMax - xMin) * i / N;
+      pts.push({ x, y: curve.c0 + curve.c1 * x + curve.c2 * x * x });
+    }
+    if (curve.fill) {
+      ctx.save();
+      ctx.globalAlpha = 0.18;
+      ctx.fillStyle = curve.color || '#38bdf8';
+      ctx.beginPath();
+      ctx.moveTo(px(pts[0].x), py(0));
+      pts.forEach(p => ctx.lineTo(px(p.x), py(p.y)));
+      ctx.lineTo(px(pts[N].x), py(0));
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+    ctx.strokeStyle = curve.color || '#38bdf8';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    pts.forEach((p, i) => { const X = px(p.x), Y = py(p.y); if (i === 0) ctx.moveTo(X, Y); else ctx.lineTo(X, Y); });
+    ctx.stroke();
+  }
+
+  // points + labels
+  for (const p of (payload.points || [])) {
+    const X = px(p.x), Y = py(p.y);
+    ctx.beginPath();
+    ctx.arc(X, Y, 5, 0, Math.PI * 2);
+    if (p.open) {
+      ctx.fillStyle = '#0a1120'; ctx.fill();
+      ctx.strokeStyle = '#fbbf24'; ctx.lineWidth = 2; ctx.stroke();
+    } else {
+      ctx.fillStyle = '#fbbf24'; ctx.fill();
+    }
+    if (p.label) {
+      ctx.fillStyle = '#e2e8f0';
+      ctx.font = '11px sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText(String(p.label), Math.min(cssW - 90, X + 9), Math.max(12, Y - 9));
+    }
+  }
+}
+
+function showVisual(payload) {
+  const panel = $('visual');
+  if (!panel) return;
+  currentVisual = payload;
+  const stepsEl = $('steps');
+  stepsEl.textContent = '';
+  (payload.steps || []).forEach((s, i) => {
+    const div = document.createElement('div');
+    div.className = 'step';
+    const num = document.createElement('span');
+    num.className = 'num';
+    num.textContent = (i + 1) + '.';
+    div.appendChild(num);
+    const body = document.createElement('span');
+    div.appendChild(body);
+    setMath(body, s.text);
+    stepsEl.appendChild(div);
+  });
+  panel.style.display = 'block';
+  drawVisual(payload);
+}
+
+function hideVisual() {
+  currentVisual = null;
+  const panel = $('visual');
+  if (panel) panel.style.display = 'none';
+}
+
+window.addEventListener('resize', () => {
+  if (currentVisual) drawVisual(currentVisual);
+});
+
+const TOPIC_INFO = {
+  algebra:         { title: 'Algebra', desc: 'Linear equations, exponents and factoring with step-by-step visuals and progress tracking.' },
+  derivatives:     { title: 'Derivatives', desc: 'Differentiation rules, tangent slopes and rates of change with step-by-step visuals.' },
+  limits:          { title: 'Limits', desc: 'Continuity, limit evaluation and indeterminate forms with visual intuition.' },
+  integrals:       { title: 'Integrals', desc: 'Definite integrals and antiderivatives with shaded-area visuals.' },
+  linear_algebra:  { title: 'Linear Algebra', desc: '2×2 determinants, inverses and matrix arithmetic computed in Rust.' },
+  vectors:         { title: 'Vectors', desc: 'Dot products, components and vector geometry with honest diagrams.' },
+  sequences:       { title: 'Sequences', desc: 'Arithmetic sequences, common differences and term formulas.' },
+  optimization:    { title: 'Optimization', desc: 'Vertex maxima and minima of quadratics with parabola visuals.' },
+  probability:     { title: 'Probability', desc: 'Counting principles, combinations and probability ratios.' },
+  systems:         { title: 'Systems', desc: 'Simultaneous linear equations solved by elimination.' },
+  trig:            { title: 'Trig', desc: 'Exact trig values and angle identities at standard angles.' },
+  polynomials:     { title: 'Polynomials', desc: 'Roots, factoring and Vieta relations with curve visuals.' }
+};
+
+function applyTopicHeading(t) {
+  const info = TOPIC_INFO[t];
+  const h1 = document.querySelector('.page-head h1');
+  const desc = document.querySelector('.page-head .desc');
+  if (info) { h1.textContent = info.title; desc.textContent = info.desc; }
+  else { h1.textContent = 'Math Practice'; desc.textContent = 'Algebra, derivatives, limits and integrals with step-by-step visuals and progress tracking.'; }
+}
 
 document.querySelectorAll('#topicRow button').forEach(btn => {
   btn.addEventListener('click', () => {
     document.querySelectorAll('#topicRow button').forEach(b => b.classList.remove('active'));
     btn.classList.add('active');
     topic = btn.dataset.t;
+    applyTopicHeading(topic);
     nextQuestion();
   });
 });
@@ -265,21 +572,10 @@ document.querySelectorAll('.difficulty button').forEach(btn => {
   });
 });
 
-let useLlm = false;
-
-$('aiToggle').addEventListener('change', (e) => {
-  useLlm = e.target.checked;
-  if (!useLlm) { $('aiSource').textContent = ''; $('aiSource').className = 'source-badge'; }
-  nextQuestion();
-});
-
 $('hintBtn').addEventListener('click', async () => {
   if (!current || busy) return;
-  const useAi = useLlm;
   $('hintBtn').disabled = true;
-  $('hint').innerHTML = useAi
-    ? '<span class="spinner"></span> Nanbeige4.3-3B is thinking… (offline)'
-    : '…';
+  $('hint').innerHTML = '<span class="spinner"></span> Thinking…';
   try {
     const res = await fetch('/api/hint', {
       method: 'POST',
@@ -340,16 +636,14 @@ async function nextQuestion() {
   $('feedback').textContent = ''; $('feedback').className = 'feedback';
   $('hint').textContent = ''; $('answer').value = '';
   $('explanation').textContent = ''; $('explanation').style.display = 'none';
+  hideVisual();
   $('explainBtn').disabled = true;
   $('submitBtn').disabled = true;
-  $('thinkingText').textContent = useLlm
-    ? 'Nanbeige4.3-3B is thinking… (offline, may take up to a minute)'
-    : 'Loading question…';
+  $('thinkingText').textContent = 'Loading question…';
   $('thinking').style.display = 'flex';
   $('equation').classList.add('dim');
   try {
-    const url = useLlm ? '/api/llm/question' : '/api/question';
-    const res = await fetch(url, {
+    const res = await fetch('/api/question', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ difficulty, topic })
@@ -357,11 +651,10 @@ async function nextQuestion() {
     const data = await res.json();
     current = data.question;
     setMath($('equation'), current.prompt);
+    try {
+      if (data.visual) showVisual(data.visual); else hideVisual();
+    } catch (e) { hideVisual(); }
     $('explainBtn').disabled = false;
-    if (useLlm) {
-      $('aiSource').textContent = data.source;
-      $('aiSource').className = 'source-badge ' + data.source;
-    }
   } finally {
     busy = false;
     $('thinking').style.display = 'none';
@@ -415,19 +708,11 @@ function renderStats(stats) {
   }
 }
 
-function escapeHtml(s) {
-  return s.replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-}
-
 function checkModelStatus() {
   fetch('/api/llm/status').then(r => r.json()).then(data => {
     modelAvailable = !!data.available;
     if (data.available) return;
     $('modelBanner').classList.add('show');
-    $('aiToggle').disabled = true;
-    $('aiToggle').checked = false;
-    useLlm = false;
-    $('aiNote').classList.add('show');
     $('chatSendBtn').disabled = true;
     $('chatInput').disabled = true;
     $('chatNote').textContent = 'Model file missing — see setup steps above.';
@@ -479,6 +764,25 @@ $('chatSendBtn').addEventListener('click', sendChat);
 $('chatInput').addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChat(); }
 });
+
+// Optional URL params, e.g. /?topic=integrals&d=hard — handy for sharing
+// a specific view and for automated visual checks.
+const urlParams = new URLSearchParams(location.search);
+const urlTopic = urlParams.get('topic');
+const urlDiff = urlParams.get('d');
+if (urlTopic && document.querySelector(`#topicRow button[data-t="${urlTopic}"]`)) {
+  document.querySelectorAll('#topicRow button').forEach(b => b.classList.remove('active'));
+  const btn = document.querySelector(`#topicRow button[data-t="${urlTopic}"]`);
+  btn.classList.add('active');
+  topic = urlTopic;
+}
+applyTopicHeading(topic);
+if (urlDiff && document.querySelector(`.difficulty button[data-d="${urlDiff}"]`)) {
+  document.querySelectorAll('.difficulty button').forEach(b => b.classList.remove('active'));
+  const btn = document.querySelector(`.difficulty button[data-d="${urlDiff}"]`);
+  btn.classList.add('active');
+  difficulty = urlDiff;
+}
 
 nextQuestion();
 checkModelStatus();
