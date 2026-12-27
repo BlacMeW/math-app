@@ -25,7 +25,7 @@ mod topics;
 
 use db::Db;
 use generator::{Difficulty, Question, Topic};
-use solution::VisualPayload;
+use solution::{Curve, Point, SolutionStep, VisualPayload, Window};
 
 #[derive(Clone)]
 pub(crate) struct AppState {
@@ -55,7 +55,9 @@ struct AnswerReq {
     difficulty: String,
     /// Topic the question came from; defaults to algebra.
     topic: Option<String>,
-    answer: i64,
+    /// Student's answer; decimals accepted, but all questions have
+    /// integer solutions so anything non-integral is graded wrong.
+    answer: f64,
     /// Correct value; graded server-side.
     correct_answer: i64,
 }
@@ -102,6 +104,14 @@ struct ExplainReq {
 struct ExplainResp {
     explanation: String,
     source: &'static str,
+}
+
+#[derive(Deserialize)]
+struct RedrawReq {
+    question: String,
+    topic: Option<String>,
+    difficulty: Option<String>,
+    unclear: String,
 }
 
 #[derive(Deserialize)]
@@ -422,7 +432,7 @@ async fn answer(State(state): State<AppState>, Json(req): Json<AnswerReq>) -> im
             topic,
             &req.prompt,
             req.correct_answer,
-            req.answer,
+            req.answer as i64,
         )
         .await
     {
@@ -434,7 +444,8 @@ async fn answer(State(state): State<AppState>, Json(req): Json<AnswerReq>) -> im
     }
     match state.db.stats().await {
         Ok(stats) => Json(AnswerResp {
-            correct: req.answer == req.correct_answer,
+            correct: req.answer.fract() == 0.0
+            && req.answer as i64 == req.correct_answer,
             stats,
         })
         .into_response(),
@@ -455,6 +466,123 @@ async fn stats(State(state): State<AppState>) -> impl IntoResponse {
         )
             .into_response(),
     }
+}
+
+/// POST /api/llm/redraw — redraw the unclear part of a solution as a graph.
+/// The local model returns a small plot spec (quadratic curves + points);
+/// we sanitize it into a VisualPayload the frontend can draw directly.
+async fn redraw(State(state): State<AppState>, Json(req): Json<RedrawReq>) -> axum::response::Response {
+    let question = req.question.trim();
+    if question.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "empty question"})),
+        )
+            .into_response();
+    }
+    if question.chars().count() > 2000 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "question too long (max 2000 characters)"})),
+        )
+            .into_response();
+    }
+    let unclear = req.unclear.trim();
+    if unclear.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "empty unclear step"})),
+        )
+            .into_response();
+    }
+    if unclear.chars().count() > 500 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "unclear step too long (max 500 characters)"})),
+        )
+            .into_response();
+    }
+    let (topic, difficulty) = match parse_topic_difficulty(
+        req.topic.as_deref(),
+        req.difficulty.as_deref(),
+    ) {
+        Ok(pair) => pair,
+        Err((status, body)) => return (status, body).into_response(),
+    };
+    if !state.llm.is_configured() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": "model unavailable"})),
+        )
+            .into_response();
+    }
+    let Some(spec) = state.llm.redraw(question, Some(topic), Some(difficulty), unclear).await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": "model could not produce a redraw"})),
+        )
+            .into_response();
+    };
+    // Sanitize: drop non-finite / extreme values, cap counts.
+    let palette = ["#60a5fa", "#fbbf24", "#34d399"];
+    let mut curves: Vec<Curve> = Vec::new();
+    for (i, c) in spec.curves().iter().take(4).enumerate() {
+        let vals = [c.c0, c.c1, c.c2];
+        if !vals.iter().all(|v| v.is_finite() && v.abs() <= 1e6) {
+            continue;
+        }
+        curves.push(Curve {
+            label: if c.label.trim().is_empty() {
+                format!("y = {:.2} + {:.2}x + {:.2}x\u{00b2}", c.c0, c.c1, c.c2)
+            } else {
+                c.label.trim().chars().take(40).collect()
+            },
+            fill: false,
+            c0: c.c0,
+            c1: c.c1,
+            c2: c.c2,
+            color: palette[i % palette.len()].to_string(),
+        });
+    }
+    let mut points: Vec<Point> = Vec::new();
+    for pt in spec.points().iter().take(10) {
+        if pt.x.is_finite() && pt.y.is_finite() && pt.x.abs() <= 1e6 && pt.y.abs() <= 1e6 {
+            points.push(Point {
+                x: pt.x,
+                y: pt.y,
+                open: false,
+                label: pt.label.trim().chars().take(40).collect(),
+            });
+        }
+    }
+    if curves.is_empty() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": "model produced no drawable curves"})),
+        )
+            .into_response();
+    }
+    let window = spec.window().filter(|(x0, x1, y0, y1)| {
+        x0.is_finite() && x1.is_finite() && y0.is_finite() && y1.is_finite()
+            && x0 < x1 && y0 < y1
+            && (x1 - x0) <= 1e6 && (y1 - y0) <= 1e6
+    });
+    let window = window
+        .map(|(x0, x1, y0, y1)| Window { x_min: x0, x_max: x1, y_min: y0, y_max: y1 })
+        .unwrap_or(Window { x_min: -10.0, x_max: 10.0, y_min: -10.0, y_max: 10.0 });
+    let note = spec.note().trim();
+    let note = if note.chars().count() > 300 {
+        format!("{}\u{2026}", note.chars().take(300).collect::<String>())
+    } else {
+        note.to_string()
+    };
+    let visual = VisualPayload {
+        steps: vec![SolutionStep { text: note }],
+        curves,
+        points,
+        window,
+    };
+    Json(serde_json::json!({"visual": visual, "source": "llm"})).into_response()
 }
 
 async fn llm_status(State(state): State<AppState>) -> impl IntoResponse {
@@ -481,6 +609,7 @@ fn router(state: AppState) -> Router {
         .route("/api/llm/question", post(llm_question))
         .route("/api/llm/chat", post(chat))
         .route("/api/llm/chat/stream", post(chat_stream))
+        .route("/api/llm/redraw", post(redraw))
         .route("/api/llm/status", get(llm_status))
         .route("/api/hint", post(hint))
         .route("/api/hint/stream", post(hint_stream))
@@ -587,6 +716,54 @@ mod tests {
         assert_eq!(body["correct"], true);
         assert_eq!(body["stats"]["total"], 1);
         assert_eq!(body["stats"]["accuracy_pct"], 100.0);
+    }
+
+    #[tokio::test]
+    async fn decimal_answer_is_graded_wrong() {
+        let app = router(test_app().await);
+        let res = app
+            .oneshot(
+                Request::post("/api/answer")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"prompt":"3x = 12","difficulty":"easy","answer":4.5,"correct_answer":4}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), 100_000)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["correct"], false);
+    }
+
+    #[tokio::test]
+    async fn integer_sent_as_float_is_graded_correct() {
+        let app = router(test_app().await);
+        let res = app
+            .oneshot(
+                Request::post("/api/answer")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"prompt":"3x = 12","difficulty":"easy","answer":4.0,"correct_answer":4}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), 100_000)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["correct"], true);
     }
 
     #[tokio::test]
@@ -866,4 +1043,51 @@ mod tests {
         // The body stays open (model loading); close the response via drop.
         drop(res);
     }
+    #[tokio::test]
+    async fn redraw_rejects_empty_question() {
+        let app = router(test_app().await);
+        let res = app
+            .oneshot(
+                Request::post("/api/llm/redraw")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"question":"","unclear":"step 2"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn redraw_rejects_long_unclear_step() {
+        let app = router(test_app().await);
+        let long = "x".repeat(501);
+        let body = format!(r#"{{"question":"solve x^2=4","unclear":"{}"}}"#, long);
+        let res = app
+            .oneshot(
+                Request::post("/api/llm/redraw")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn redraw_returns_503_without_model() {
+        let app = router(test_app().await);
+        let res = app
+            .oneshot(
+                Request::post("/api/llm/redraw")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"question":"solve x^2=4","unclear":"step 2"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
 }
