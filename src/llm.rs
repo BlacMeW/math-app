@@ -95,7 +95,11 @@ impl LlmClient {
             .spawn(move || worker_loop(path_clone, rx, ready_for_thread))
             .ok();
 
-        Self { tx: Some(tx), ready, model_path }
+        Self {
+            tx: Some(tx),
+            ready,
+            model_path,
+        }
     }
 
     pub fn is_configured(&self) -> bool {
@@ -112,6 +116,14 @@ impl LlmClient {
             Topic::Derivatives => "derivatives",
             Topic::Limits => "limits",
             Topic::Integrals => "integrals",
+            Topic::LinearAlgebra => "linear_algebra",
+            Topic::Vectors => "vectors",
+            Topic::Sequences => "sequences",
+            Topic::Optimization => "optimization",
+            Topic::Probability => "probability",
+            Topic::Systems => "systems",
+            Topic::Trig => "trig",
+            Topic::Polynomials => "polynomials",
         }
     }
 
@@ -160,7 +172,11 @@ impl LlmClient {
     /// Ask the model to generate a question with an integer answer.
     /// Falls back to `None` if the model is unavailable or the reply can't be
     /// parsed as valid JSON with a usable integer answer.
-    pub async fn generate_question(&self, topic: Topic, difficulty: Difficulty) -> Option<LlmQuestion> {
+    pub async fn generate_question(
+        &self,
+        topic: Topic,
+        difficulty: Difficulty,
+    ) -> Option<LlmQuestion> {
         const SYSTEM: &str = "\
 You are a math question generator. You must respond with ONLY a single \
 JSON object, no markdown, no code fences, no extra text. \
@@ -184,7 +200,12 @@ Respond with only the JSON object.",
     }
 
     /// Ask the model for a pedagogical hint (never the answer itself).
-    pub async fn hint(&self, prompt: &str, topic: Option<Topic>, difficulty: Option<Difficulty>) -> Option<String> {
+    pub async fn hint(
+        &self,
+        prompt: &str,
+        topic: Option<Topic>,
+        difficulty: Option<Difficulty>,
+    ) -> Option<String> {
         const SYSTEM: &str = "\
 You are a friendly math tutor. Give a short hint (1-3 sentences) that guides \
 the student toward the solution method without revealing the answer.";
@@ -259,11 +280,7 @@ fn strip_think(text: &str) -> String {
 
 /// Long-running worker thread: loads the model once, then serves chat
 /// requests sequentially. Reports load success/failure via `ready`.
-fn worker_loop(
-    model_path: String,
-    rx: mpsc::Receiver<WorkerInput>,
-    ready: Arc<OnceLock<()>>,
-) {
+fn worker_loop(model_path: String, rx: mpsc::Receiver<WorkerInput>, ready: Arc<OnceLock<()>>) {
     // Initialize the llama.cpp backend once per process.
     let backend = match LlamaBackend::init() {
         Ok(b) => b,
@@ -299,7 +316,11 @@ fn worker_loop(
     while let Ok(input) = rx.recv() {
         match input {
             WorkerInput::Shutdown => break,
-            WorkerInput::Chat { system, user, reply_tx } => {
+            WorkerInput::Chat {
+                system,
+                user,
+                reply_tx,
+            } => {
                 let reply = run_chat(&model, &backend, &system, &user);
                 let _ = reply_tx.send(reply);
             }
@@ -318,8 +339,7 @@ fn run_chat(
     user: &str,
 ) -> Option<String> {
     // Fresh context per request: no reused KV cache → no position conflicts.
-    let ctx_params = LlamaContextParams::default()
-        .with_n_ctx(std::num::NonZeroU32::new(4096));
+    let ctx_params = LlamaContextParams::default().with_n_ctx(std::num::NonZeroU32::new(4096));
     let mut ctx = model.new_context(backend, ctx_params).ok()?;
 
     // Use the model's baked-in chat template (Nanbeige4.3 ships ChatML),
@@ -424,7 +444,8 @@ mod tests {
 
     #[test]
     fn extracts_json_object_from_prose() {
-        let reply = "Sure! Here it is: {\"prompt\":\"x\",\"answer\":1,\"hint\":\"h\"} hope that helps";
+        let reply =
+            "Sure! Here it is: {\"prompt\":\"x\",\"answer\":1,\"hint\":\"h\"} hope that helps";
         let json = extract_json_object(reply).unwrap();
         assert!(json.starts_with('{') && json.ends_with('}'));
     }

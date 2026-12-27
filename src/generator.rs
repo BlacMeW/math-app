@@ -33,6 +33,14 @@ pub enum Topic {
     Derivatives,
     Limits,
     Integrals,
+    LinearAlgebra,
+    Vectors,
+    Sequences,
+    Optimization,
+    Probability,
+    Systems,
+    Trig,
+    Polynomials,
 }
 
 impl Topic {
@@ -42,6 +50,14 @@ impl Topic {
             "derivatives" => Some(Self::Derivatives),
             "limits" => Some(Self::Limits),
             "integrals" => Some(Self::Integrals),
+            "linear_algebra" => Some(Self::LinearAlgebra),
+            "vectors" => Some(Self::Vectors),
+            "sequences" => Some(Self::Sequences),
+            "optimization" => Some(Self::Optimization),
+            "probability" => Some(Self::Probability),
+            "systems" => Some(Self::Systems),
+            "trig" => Some(Self::Trig),
+            "polynomials" => Some(Self::Polynomials),
             _ => None,
         }
     }
@@ -61,8 +77,22 @@ pub struct Question {
     pub hint: String,
 }
 
-/// Generate a random algebra question for the given difficulty.
+/// Test-only convenience wrapper (production code uses `generate_with_params`).
+#[cfg(test)]
 pub fn generate(difficulty: Difficulty) -> Question {
+    generate_with_params(difficulty).0
+}
+
+/// Like [`generate`], but also returns the numeric parameters used to build
+/// the question, so callers can render a step-by-step visual explanation.
+///
+/// Param contracts (consumed by `solution::visual_for`):
+/// - Easy:   `[a, c, x]` for `a*x = c`
+/// - Medium: `[a, b, c, x]` for `a*x + b = c`
+/// - Hard:   `[0, a, b, d, x]` for `a*x - b = d`
+///           `[1, a, b, c, d, x]` for `a*x + b = c*x + d`
+///           `[2, a, inner, d, x]` for `a*(x + inner) = d`
+pub fn generate_with_params(difficulty: Difficulty) -> (Question, Vec<i64>) {
     let mut rng = rand::thread_rng();
     match difficulty {
         Difficulty::Easy => generate_easy(&mut rng),
@@ -81,56 +111,65 @@ pub fn nonzero(rng: &mut impl Rng, lo: i64, hi: i64) -> i64 {
 }
 
 /// `a*x = c` with small a.
-fn generate_easy(rng: &mut impl Rng) -> Question {
+fn generate_easy(rng: &mut impl Rng) -> (Question, Vec<i64>) {
     let a = nonzero(rng, 2, 9);
     let x = rng.gen_range(2..=12);
     let c = a * x;
-    Question {
-        id: rng.gen(),
-        topic: Topic::Algebra,
-        difficulty: Difficulty::Easy,
-        prompt: format!("Solve for x:  $ {a}x = {c} $"),
-        answer: x,
-        hint: "Divide both sides by the number in front of x.".to_string(),
-    }
+    (
+        Question {
+            id: rng.gen(),
+            topic: Topic::Algebra,
+            difficulty: Difficulty::Easy,
+            prompt: format!("Solve for x:  $ {a}x = {c} $"),
+            answer: x,
+            hint: "Divide both sides by the number in front of x.".to_string(),
+        },
+        vec![a, c, x],
+    )
 }
 
 /// `a*x + b = c`.
-fn generate_medium(rng: &mut impl Rng) -> Question {
+fn generate_medium(rng: &mut impl Rng) -> (Question, Vec<i64>) {
     let a = nonzero(rng, 2, 9);
     let x = rng.gen_range(2..=12);
     let b = rng.gen_range(1..=20);
     let c = a * x + b;
-    Question {
-        id: rng.gen(),
-        topic: Topic::Algebra,
-        difficulty: Difficulty::Medium,
-        prompt: format!("Solve for x:  $ {a}x + {b} = {c} $"),
-        answer: x,
-        hint: "Subtract the constant from both sides, then divide.".to_string(),
-    }
+    (
+        Question {
+            id: rng.gen(),
+            topic: Topic::Algebra,
+            difficulty: Difficulty::Medium,
+            prompt: format!("Solve for x:  $ {a}x + {b} = {c} $"),
+            answer: x,
+            hint: "Subtract the constant from both sides, then divide.".to_string(),
+        },
+        vec![a, b, c, x],
+    )
 }
 
 /// `a*x - b = c`, `a*x + b = c*x + d`, or equations with x on both sides.
-fn generate_hard(rng: &mut impl Rng) -> Question {
+fn generate_hard(rng: &mut impl Rng) -> (Question, Vec<i64>) {
     let a = nonzero(rng, 2, 9);
     let b = nonzero(rng, 2, 20);
     let x = rng.gen_range(2..=12);
     let c = nonzero(rng, 1, 9);
 
     let variant = rng.gen_range(0..3);
-    let question = match variant {
+    let (question, params) = match variant {
         0 => {
             // a*x - b = d
             let d = a * x - b;
-            Question {
-                id: rng.gen(),
-                topic: Topic::Algebra,
-                difficulty: Difficulty::Hard,
-                prompt: format!("Solve for x:  $ {a}x - {b} = {d} $"),
-                answer: x,
-                hint: "Add the constant to both sides, then divide.".to_string(),
-            }
+            (
+                Question {
+                    id: rng.gen(),
+                    topic: Topic::Algebra,
+                    difficulty: Difficulty::Hard,
+                    prompt: format!("Solve for x:  $ {a}x - {b} = {d} $"),
+                    answer: x,
+                    hint: "Add the constant to both sides, then divide.".to_string(),
+                },
+                vec![0, a, b, d, x],
+            )
         }
         1 => {
             // a*x + b = c*x + d  => x = (d - b) / (a - c)
@@ -139,30 +178,36 @@ fn generate_hard(rng: &mut impl Rng) -> Question {
             if diff == 0 {
                 return generate_hard(rng);
             }
-            Question {
-                id: rng.gen(),
-                topic: Topic::Algebra,
-                difficulty: Difficulty::Hard,
-                prompt: format!("Solve for x:  $ {a}x + {b} = {c}x + {} $", b + diff * x),
-                answer: x,
-                hint: "Move the x terms to one side and constants to the other."
-                    .to_string(),
-            }
+            let d = b + diff * x;
+            (
+                Question {
+                    id: rng.gen(),
+                    topic: Topic::Algebra,
+                    difficulty: Difficulty::Hard,
+                    prompt: format!("Solve for x:  $ {a}x + {b} = {c}x + {d} $"),
+                    answer: x,
+                    hint: "Move the x terms to one side and constants to the other.".to_string(),
+                },
+                vec![1, a, b, c, d, x],
+            )
         }
         _ => {
             // a*(x + b) = c
             let inner = rng.gen_range(1..=10);
             let d = a * (x + inner);
-            Question {
-                id: rng.gen(),
-                topic: Topic::Algebra,
-                difficulty: Difficulty::Hard,
-                prompt: format!("Solve for x:  $ {a}(x + {inner}) = {d} $"),
-                answer: x,
-                hint: "Divide both sides by the number outside the parentheses first."
-                    .to_string(),
-            }
+            (
+                Question {
+                    id: rng.gen(),
+                    topic: Topic::Algebra,
+                    difficulty: Difficulty::Hard,
+                    prompt: format!("Solve for x:  $ {a}(x + {inner}) = {d} $"),
+                    answer: x,
+                    hint: "Divide both sides by the number outside the parentheses first."
+                        .to_string(),
+                },
+                vec![2, a, inner, d, x],
+            )
         }
     };
-    question
+    (question, params)
 }
