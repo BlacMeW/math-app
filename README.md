@@ -11,12 +11,16 @@ Offline algebra & calculus practice web app for students, with a built-in **Nanb
 
 | Feature | Description |
 |---|---|
-| 📚 4 topics × 3 difficulties | Algebra, Derivatives, Limits, Integrals × easy / medium / hard |
+| 📚 12 topics × 3 difficulties | Algebra, Derivatives, Limits, Integrals, Linear Algebra, Vectors, Sequences, Optimization, Probability, Systems of equations, Trigonometry, Polynomials × easy / medium / hard |
 | 🤖 AI question generation | Nanbeige4.3-3B generates questions; automatic rule-based fallback when the model is missing |
 | ✅ Server-side grading | Answers are graded on the server (not manipulable from the browser) |
 | 📊 Progress tracking | Stats (total, correct, streak) persisted in SQLite |
 | 💡 Hints & explanations | Context-aware hints and worked explanations per question |
 | 💬 "Ask AI" chat | Free-form math questions answered by the local model |
+| ⚡ Streaming answers | Chat, hints and explanations stream token-by-token via SSE |
+| 🖼️ Interactive plots | Zoom in/out/reset on generated graphs, rendered on canvas |
+| 💭 Quick-prompt bubbles | One-tap starter questions per topic (prediction-style bubbles) |
+| 🎨 Redraw as a teacher | Tell the AI what's unclear and it redraws the visual explanation |
 | 🔽 Model download guidance | In-app banner with download link + status endpoint |
 | 🔢 Visual math rendering | LaTeX notation rendered visually with KaTeX, XSS-safe |
 | 📴 Fully offline | No CDN, no telemetry; works on a disconnected machine |
@@ -25,14 +29,27 @@ All question answers are **integers**, which keeps grading simple and unambiguou
 
 ## Quick Start (အမြန်စတင်နည်း)
 
+### Prerequisites
+
+- **Rust** toolchain (edition 2021) — install via [rustup](https://rustup.rs/)
+- **C/C++ build tools** for compiling llama.cpp from source:
+  - macOS: `xcode-select --install`
+  - Linux: `build-essential` + `cmake` (e.g. `sudo apt install build-essential cmake`)
+
+### Clone & run
+
 ```bash
-# 1. Build (first build takes a few minutes — llama.cpp compiles from source)
+# 1. Clone the repo
+git clone https://github.com/BlacMeW/math-app.git
+cd math-app
+
+# 2. Build (first build takes a few minutes — llama.cpp compiles from source)
 cargo build --release
 
-# 2. Run
+# 3. Run
 ./target/release/math-app
 
-# 3. Open http://localhost:3000 in your browser
+# 4. Open http://localhost:3000 in your browser
 ```
 
 > **Note:** The app works immediately **without** the AI model — question
@@ -107,14 +124,21 @@ All request/response bodies are JSON. Static frontend files are served from `sta
 
 | Method | Endpoint | Body | Description |
 |---|---|---|---|
-| POST | `/api/question` | `{"difficulty": "easy\|medium\|hard", "topic": "algebra\|derivatives\|limits\|integrals"}` | Rule-based question generation |
+| POST | `/api/question` | `{"difficulty": "easy\|medium\|hard", "topic": "<topic>"}` | Rule-based question generation (12 topics, see below) |
 | POST | `/api/llm/question` | same as above | LLM-generated question; returns `{"question", "source": "llm"\|"fallback"}` |
 | POST | `/api/llm/chat` | `{"prompt": "..."}` (max 2000 chars) | Free-form "Ask AI" chat; returns `{"answer", "source"}` |
+| POST | `/api/llm/chat/stream` | `{"prompt": "..."}` | Same chat, streamed as SSE (`text/event-stream`) |
 | GET | `/api/llm/status` | — | `{"available", "model_path", "message"}` |
+| POST | `/api/llm/redraw` | `{"question" (≤2000 chars), "unclear" (≤500 chars), "topic?", "difficulty?"}` | Teacher-style visual redraw; returns `{"visual", "source": "llm"}` |
 | POST | `/api/hint` | `{"prompt", "hint?", "topic?", "difficulty?"}` | Generate a hint for the current question |
+| POST | `/api/hint/stream` | same as above | Hint streamed as SSE |
 | POST | `/api/explain` | `{"prompt", "correct_answer"}` | Explanation with the correct answer |
+| POST | `/api/explain/stream` | same as above | Explanation streamed as SSE |
 | POST | `/api/answer` | `{"prompt", "user_answer", ...}` | Grade the answer, record to DB; returns `{"correct", "stats"}` |
+| POST | `/api/plot` | plot request body | Generate plot data for graphing |
 | GET | `/api/stats` | — | Aggregate progress statistics |
+
+Valid `topic` values (12): `algebra`, `derivatives`, `limits`, `integrals`, `linear_algebra`, `vectors`, `sequences`, `optimization`, `probability`, `systems`, `trig`, `polynomials`.
 
 Defaults: `topic` = `algebra`, `difficulty` = `easy`. All answers are integers.
 
@@ -135,6 +159,9 @@ math-app/
 │   ├── llm.rs         # LlmClient — llama-cpp-2 worker thread, env config, fallback signaling
 │   ├── generator.rs   # rule-based algebra question generator
 │   ├── calculus.rs    # rule-based derivatives / limits / integrals generator (LaTeX prompts)
+│   ├── topics.rs      # rule-based generators for the 8 extended topics
+│   ├── solution.rs    # visual payloads (plot data) for solutions & redraws
+│   ├── plot.rs        # plot/graph generation helpers
 │   └── db.rs          # SQLite persistence (sqlx)
 ├── static/
 │   ├── index.html     # single-file frontend (vanilla JS, XSS-safe math rendering)
@@ -151,7 +178,7 @@ math-app/
 cargo test
 ```
 
-21 tests cover the rule-based generators (algebra + calculus), grading logic, statistics, and API handlers. All tests must pass before merging changes.
+39 tests cover the rule-based generators (algebra + calculus + the 8 extended topics), visual payloads / redraw validation, grading logic, statistics, and API handlers. All tests must pass before merging changes.
 
 > [!TIP]
 > `cargo clippy` currently reports known dead-code warnings for
