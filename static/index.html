@@ -202,17 +202,52 @@
   /* visualization panel */
   .visual { margin-top: 4px; }
   .visual .canvas-wrap {
+    position: relative;
     background: #0a1120; border: 1px solid var(--border-soft);
     border-radius: 12px; padding: 10px;
   }
   .visual canvas { width: 100%; height: 300px; display: block; border-radius: 8px; }
   .visual img#plotImg { width: 100%; display: none; border-radius: 8px; }
+  .visual canvas { outline: none; }
+  .visual canvas:focus-visible { box-shadow: 0 0 0 2px rgba(89, 179, 255, 0.55); }
+  .canvas-controls { position: absolute; top: 18px; right: 18px; display: flex; gap: 6px; z-index: 2; }
+  .canvas-controls button {
+    min-width: 32px; height: 32px; border-radius: 8px; border: 1px solid var(--border);
+    background: rgba(16, 26, 45, 0.85); color: var(--text); font-size: 16px; line-height: 1;
+    cursor: pointer; transition: border-color 0.15s ease, background 0.15s ease;
+    user-select: none; padding: 0 6px;
+  }
+  .canvas-controls button:hover { border-color: var(--accent); background: rgba(24, 38, 64, 0.95); }
+  .canvas-controls button:active { transform: scale(0.94); }
+  .streaming-caret::after {
+    content: "\258D"; color: var(--accent); animation: caretBlink 0.9s steps(1) infinite; margin-left: 2px;
+  }
+  @keyframes caretBlink { 50% { opacity: 0; } }
   .visual .steps { margin-top: 14px; display: flex; flex-direction: column; gap: 8px; }
   .visual .steps .step {
     font-size: .9rem; color: var(--text); background: var(--card-2);
     border: 1px solid var(--border-soft); border-radius: 10px; padding: 9px 14px;
   }
   .visual .steps .step .num { color: var(--accent); font-weight: 700; margin-right: 6px; }
+  .visual .steps .step .redraw-btn {
+    margin-left: 8px; cursor: pointer; background: none; border: 1px solid var(--border-soft);
+    border-radius: 8px; font-size: .8rem; padding: 1px 6px; color: var(--text);
+  }
+  .visual .steps .step .redraw-btn:hover { border-color: var(--accent); }
+  .visual .redraw-note { margin-top: 10px; font-size: .85rem; color: var(--muted); }
+
+  /* suggestion bubbles (topic-aware + quick prompts) */
+  .bubble-row { margin-top: 10px; display: flex; flex-wrap: wrap; gap: 8px; }
+  .bubble {
+    font: inherit; font-size: .82rem; color: var(--accent); cursor: pointer;
+    background: rgba(56,189,248,.08); border: 1px solid rgba(56,189,248,.35);
+    border-radius: 999px; padding: 5px 13px; transition: background .12s, transform .08s, border-color .12s;
+  }
+  .bubble:hover { background: rgba(56,189,248,.18); border-color: var(--accent); }
+  .bubble:active { transform: scale(0.96); }
+  .bubble.topic { color: #34d399; background: rgba(52,211,153,.08); border-color: rgba(52,211,153,.35); }
+  .bubble.topic:hover { background: rgba(52,211,153,.18); border-color: #34d399; }
+  .bubble-label { font-size: .78rem; color: var(--muted); align-self: center; margin-right: 2px; }
 
   @media (max-width: 860px) {
     .shell { flex-direction: column; }
@@ -305,10 +340,16 @@
       <div class="card">
         <div class="section-header">Function Curve &amp; Step-by-Step Solution</div>
         <div class="canvas-wrap">
-          <canvas id="graph"></canvas>
+          <canvas id="graph" tabindex="0"></canvas>
           <img id="plotImg" alt="matplotlib plot" />
+          <div class="canvas-controls">
+            <button id="zoomInBtn" type="button" title="Zoom in (+)">+</button>
+            <button id="zoomOutBtn" type="button" title="Zoom out (-)">&#8722;</button>
+            <button id="zoomResetBtn" type="button" title="Reset view (0)">&#8634;</button>
+          </div>
         </div>
         <div class="steps" id="steps"></div>
+        <div class="bubble-row" id="questionSuggestions"></div>
       </div>
     </div>
 
@@ -328,6 +369,7 @@
 
     <div class="card">
       <div class="section-header">Ask AI Anything</div>
+      <div class="bubble-row" id="chatSuggestions"></div>
       <textarea id="chatInput" rows="3" maxlength="2000" placeholder="Type any question… (Enter to send, Shift+Enter for newline)"></textarea>
       <div class="actions">
         <button class="primary" id="chatSendBtn">Send</button>
@@ -368,6 +410,12 @@ function setMath(el, text) {
 // Resolves to { text, ok } — ok=false means no tokens arrived (model
 // unavailable or network trouble), so callers can fall back to JSON.
 async function streamLLM(url, body, onText) {
+  let caretEl = null;
+  const wrapped = (txt) => {
+    if (caretEl === null) caretEl = onText.__el || null;
+    if (caretEl) caretEl.classList.add('streaming-caret');
+    onText(txt);
+  };
   let res;
   try {
     res = await fetch(url, {
@@ -398,7 +446,7 @@ async function streamLLM(url, body, onText) {
           if (typeof j.t === 'string') {
             full += j.t;
             got = true;
-            onText(full);
+            wrapped(full);
           }
         } catch { /* ignore malformed frame */ }
       }
@@ -413,7 +461,15 @@ async function streamLLM(url, body, onText) {
       if (!drain()) { try { reader.cancel(); } catch {} break; }
     }
   } catch { /* stream dropped mid-flight; return what we have */ }
+  if (caretEl) caretEl.classList.remove('streaming-caret');
   return { text: full, ok: got };
+}
+
+// Attach the element whose caret should blink during streaming.
+function streamInto(el) {
+  const fn = (txt) => { el.textContent = txt; };
+  fn.__el = el;
+  return fn;
 }
 
 let current = null;
@@ -421,6 +477,8 @@ let difficulty = 'easy';
 let topic = 'algebra';
 let busy = false;
 let currentVisual = null;
+let redrawBusy = false;
+let originalVisual = null;
 
 // ---- Interactive canvas plotting ----
 // Vanilla-JS canvas plot with hover crosshair + coordinate readout, wheel zoom,
@@ -438,6 +496,31 @@ function resetView(payload) {
 
 function viewChanged() {
   if (basePayload && view) drawCanvasVisual(basePayload, view);
+}
+
+// Zoom the current view around a world-space anchor point by `factor`
+// (factor < 1 zooms in). Shared by wheel, buttons, keyboard and pinch.
+function zoomAround(anchor, factor) {
+  if (!view || !basePayload) return;
+  const bw = basePayload.window.x_max - basePayload.window.x_min;
+  const nw = (view.x_max - view.x_min) * factor;
+  if (nw < bw / 200 || nw > bw * 10) return;
+  const nh = (view.y_max - view.y_min) * factor;
+  const rx = (anchor.x - view.x_min) / (view.x_max - view.x_min);
+  const ry = (anchor.y - view.y_min) / (view.y_max - view.y_min);
+  view.x_min = anchor.x - rx * nw;
+  view.x_max = anchor.x + (1 - rx) * nw;
+  view.y_min = anchor.y - ry * nh;
+  view.y_max = anchor.y + (1 - ry) * nh;
+  viewChanged();
+}
+
+// Pan the view by a world-space delta.
+function panBy(dx, dy) {
+  if (!view) return;
+  view.x_min -= dx; view.x_max -= dx;
+  view.y_min += dy; view.y_max += dy;
+  viewChanged();
 }
 
 function worldFromEvent(canvas, e) {
@@ -468,30 +551,9 @@ function nearestCurvePoint(payload, x) {
 async function drawVisual(payload) {
   const canvas = $('graph');
   if (!canvas || !payload || !payload.window) return;
+  // Always render the interactive canvas (hover, zoom, pan, touch, keys).
   const img = $('plotImg');
-
-  // Try server-side matplotlib rendering first (static PNG, no interactivity).
-  // If it succeeds we still keep the interactive canvas as a togglable fallback.
-  if (img) {
-    img.style.display = 'none';
-    canvas.style.display = 'block';
-    try {
-      const resp = await fetch('/api/plot', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      if (resp.ok && img.style.display === 'none') {
-        const blob = await resp.blob();
-        if (blob.type === 'image/png' && img.style.display === 'none') {
-          img.src = URL.createObjectURL(blob);
-          img.style.display = 'block';
-          return;
-        }
-      }
-    } catch (e) { /* fall through to interactive canvas */ }
-  }
-
+  if (img) { img.style.display = 'none'; }
   drawCanvasVisual(payload, payload.window);
 }
 
@@ -690,20 +752,70 @@ function attachCanvasInteraction() {
   canvas.addEventListener('wheel', (e) => {
     if (!view || !basePayload) return;
     e.preventDefault();
-    const focus = worldFromEvent(canvas, e);
-    const factor = e.deltaY > 0 ? 1.15 : 1 / 1.15;
-    const bw = basePayload.window.x_max - basePayload.window.x_min;
-    const nw = (view.x_max - view.x_min) * factor;
-    if (nw < bw / 200 || nw > bw * 10) return;
-    const nh = (view.y_max - view.y_min) * factor;
-    const rx = (focus.x - view.x_min) / (view.x_max - view.x_min);
-    const ry = (focus.y - view.y_min) / (view.y_max - view.y_min);
-    view.x_min = focus.x - rx * nw;
-    view.x_max = focus.x + (1 - rx) * nw;
-    view.y_min = focus.y - ry * nh;
-    view.y_max = focus.y + (1 - ry) * nh;
-    viewChanged();
+    zoomAround(worldFromEvent(canvas, e), e.deltaY > 0 ? 1.15 : 1 / 1.15);
   }, { passive: false });
+
+  // ---- Touch: 1-finger drag pans, 2-finger pinch zooms ----
+  let touch = null; // {mode:'pan', startX, startY, view} or {mode:'pinch', startDist, anchor}
+  const touchWorld = (t) => {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: view.x_min + (t.clientX - rect.left) / rect.width * (view.x_max - view.x_min),
+      y: view.y_min + (rect.height - (t.clientY - rect.top)) / rect.height * (view.y_max - view.y_min)
+    };
+  };
+  canvas.addEventListener('touchstart', (e) => {
+    if (!view) return;
+    if (e.touches.length === 1) {
+      const t = e.touches[0];
+      touch = { mode: 'pan', startX: t.clientX, startY: t.clientY, view: Object.assign({}, view) };
+    } else if (e.touches.length === 2) {
+      const a = e.touches[0], b = e.touches[1];
+      const dx = a.clientX - b.clientX, dy = a.clientY - b.clientY;
+      const midClient = { clientX: (a.clientX + b.clientX) / 2, clientY: (a.clientY + b.clientY) / 2 };
+      touch = { mode: 'pinch', startDist: Math.hypot(dx, dy) || 1, anchor: touchWorld(midClient) };
+    }
+  }, { passive: true });
+
+  canvas.addEventListener('touchmove', (e) => {
+    if (!view || !touch) return;
+    e.preventDefault();
+    if (touch.mode === 'pan' && e.touches.length === 1) {
+      const t = e.touches[0];
+      const rect = canvas.getBoundingClientRect();
+      const dx = (t.clientX - touch.startX) / rect.width * (touch.view.x_max - touch.view.x_min);
+      const dy = (t.clientY - touch.startY) / rect.height * (touch.view.y_max - touch.view.y_min);
+      view.x_min = touch.view.x_min - dx;
+      view.x_max = touch.view.x_max - dx;
+      view.y_min = touch.view.y_min + dy;
+      view.y_max = touch.view.y_max + dy;
+      viewChanged();
+    } else if (touch.mode === 'pinch' && e.touches.length === 2) {
+      const a = e.touches[0], b = e.touches[1];
+      const dx = a.clientX - b.clientX, dy = a.clientY - b.clientY;
+      const dist = Math.hypot(dx, dy) || 1;
+      zoomAround(touch.anchor, touch.startDist / dist);
+    }
+  }, { passive: false });
+
+  canvas.addEventListener('touchend', () => { touch = null; }, { passive: true });
+
+  // ---- Keyboard: +/-/0 and arrow-key pan when canvas is focused ----
+  canvas.addEventListener('keydown', (e) => {
+    if (!view || !basePayload) return;
+    const stepX = (view.x_max - view.x_min) * 0.1;
+    const stepY = (view.y_max - view.y_min) * 0.1;
+    const center = { x: (view.x_min + view.x_max) / 2, y: (view.y_min + view.y_max) / 2 };
+    switch (e.key) {
+      case '+': case '=': zoomAround(center, 1 / 1.25); e.preventDefault(); break;
+      case '-': case '_': zoomAround(center, 1.25); e.preventDefault(); break;
+      case '0': resetView(basePayload); viewChanged(); e.preventDefault(); break;
+      case 'ArrowLeft': panBy(stepX, 0); e.preventDefault(); break;
+      case 'ArrowRight': panBy(-stepX, 0); e.preventDefault(); break;
+      case 'ArrowUp': panBy(0, stepY); e.preventDefault(); break;
+      case 'ArrowDown': panBy(0, -stepY); e.preventDefault(); break;
+    }
+  });
 
   canvas.addEventListener('dblclick', () => {
     if (basePayload) { resetView(basePayload); viewChanged(); }
@@ -730,14 +842,99 @@ function showVisual(payload) {
     const body = document.createElement('span');
     div.appendChild(body);
     setMath(body, s.text);
+    const rb = document.createElement('button');
+    rb.type = 'button';
+    rb.className = 'redraw-btn';
+    rb.textContent = '\U0001F3A8';
+    rb.title = '\u1017\u1031\u1012\u103d\u103a\u1010\u103d\u103a\u1038\u1015\u103c\u1031\u103a\u1015\u103b\u102f \u1005\u1031\u1038\u1015\u103c\u1010\u103d\u1004\u103a\u102d\u102f\u1015\u103c\u1031\u103a\u1015\u103b\u102f \u1015\u102d\u101d\u1031\u102c\u1038\u1015\u103b\u101e\u1031\u1037\u1019\u103b\u103a\u1036\u1015\u103d\u1004\u103a\u102d\u1015\u103c\u1031\u103a\u1015\u103b\u102f';
+    rb.addEventListener('click', () => redrawVisual(s.text));
+    div.appendChild(rb);
     stepsEl.appendChild(div);
   });
   panel.style.display = 'block';
   drawVisual(payload);
 }
 
+async function redrawVisual(stepText) {
+  if (redrawBusy || !current || !currentVisual) return;
+  if (!modelAvailable) {
+    const note = $('chatNote');
+    if (note) note.textContent = 'Offline model unavailable \u2014 load the model first, then try again.';
+    return;
+  }
+  redrawBusy = true;
+  const oldNote = document.querySelector('.visual .redraw-note');
+  if (oldNote) oldNote.remove();
+  try {
+    const res = await fetch('/api/llm/redraw', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        question: current.prompt,
+        topic: current.topic || null,
+        difficulty: current.difficulty || null,
+        unclear: stepText
+      })
+    });
+    if (!res.ok) {
+      const msg = res.status === 503
+        ? '\u101b\u103d\u102f\u102d\u1015\u103a \u1021\u1031\u101c\u1031\u1038\u1015\u103c\u103a\u101c\u103e\u103a \u1021\u1014\u103c\u1031\u1037\u1019\u103b\u103a \u1019\u1031\u103b\u1014\u103d\u103a \u1015\u1015\u103c\u1015\u103a\u1036\u1015\u103d\u1004\u103a\u102d \u1015\u102e\u1031\u1038\u1015\u103c\u103a\u101c\u1014\u103c\u1014\u103a'
+        : '\u1015\u1005\u1031\u1038\u1015\u103c\u1010\u103d\u1004\u103a\u102d\u1015\u103c\u1031\u103a\u1015\u103b\u102f \u1015\u102d\u101d\u1031\u102c\u1038 \u101d\u1031\u102c\u1015\u103a\u101c\u103a\u102d\u1015\u103b\u101e\u1015\u103a\u1036 \u1015\u101c\u1031\u102d\u1015\u103a \u101e\u103d\u1015\u103a\u1015\u100a\u103a\u1036\u1015\u103c\u103a\u101c\u1014\u103c\u1014\u103a';
+      showRedrawNote(msg, false);
+      return;
+    }
+    const data = await res.json();
+    const v = data && data.visual;
+    if (!v || !v.curves || !v.curves.length) {
+      showRedrawNote('\u101b\u103d\u102f\u102d\u1015\u103a \u1015\u1004\u102d\u1036\u1015\u103c\u103a\u101c\u1014\u103c \u101e\u101b\u1031\u1038\u1015\u103e\u103a \u1015\u101c\u1031\u102d\u1015\u103a \u101e\u103d\u1015\u103a\u1015\u100a\u103a\u1036\u1015\u103c\u103a\u101c\u1014\u103c\u1014\u103a', false);
+      return;
+    }
+    if (!originalVisual) originalVisual = currentVisual;
+    currentVisual = v;
+    basePayload = v;
+    resetView(v);
+    drawVisual(v);
+    showRedrawNote((v.note ? v.note + ' ' : '') + '\u2190 \u101d\u102d\u1010\u103d\u103a\u1015\u103c\u1010\u103d\u104b \u1015\u1005\u1031\u1038\u1015\u103c\u1010\u103d\u1004\u103a\u102d\u1015\u103c\u1031\u103a\u1015\u103b\u102f', true);
+  } catch (e) {
+    showRedrawNote('\u1001\u1031\u1004\u1005\u103a\u1015\u103a \u1015\u101c\u1031\u102d\u1015\u103a \u101e\u103d\u1015\u103a\u1015\u100a\u103a\u1036\u1015\u103c\u103a\u101c\u1014\u103c\u1014\u103a', false);
+  } finally {
+    redrawBusy = false;
+  }
+}
+
+function showRedrawNote(text, withRestore) {
+  const panel = $('visual');
+  if (!panel) return;
+  let note = panel.querySelector('.redraw-note');
+  if (!note) {
+    note = document.createElement('div');
+    note.className = 'redraw-note';
+    panel.appendChild(note);
+  }
+  note.textContent = '';
+  note.textContent = text;
+  if (withRestore) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'redraw-btn';
+    btn.style.marginLeft = '8px';
+    btn.textContent = '\u21b6 \u1019\u102d\u103d\u102d\u1010\u103d\u103a\u1015\u103c\u1010\u103d\u104b';
+    btn.addEventListener('click', () => {
+      const back = originalVisual;
+      originalVisual = null;
+      const rn = panel.querySelector('.redraw-note');
+      if (rn) rn.remove();
+      if (back) { showVisual(back); originalVisual = null; }
+    });
+    note.appendChild(btn);
+  }
+}
+
 function hideVisual() {
   currentVisual = null;
+  originalVisual = null;
+  const rn = document.querySelector('.visual .redraw-note');
+  if (rn) rn.remove();
   basePayload = null;
   view = null;
   hover = null;
@@ -750,6 +947,15 @@ window.addEventListener('resize', () => {
 });
 
 attachCanvasInteraction();
+
+// Zoom control buttons (+ / − / reset) overlaying the canvas.
+(function wireZoomButtons() {
+  const inBtn = $('zoomInBtn'), outBtn = $('zoomOutBtn'), resetBtn = $('zoomResetBtn');
+  const center = () => ({ x: (view.x_min + view.x_max) / 2, y: (view.y_min + view.y_max) / 2 });
+  if (inBtn) inBtn.addEventListener('click', () => { if (view && basePayload) { zoomAround(center(), 1 / 1.25); $('graph').focus(); } });
+  if (outBtn) outBtn.addEventListener('click', () => { if (view && basePayload) { zoomAround(center(), 1.25); $('graph').focus(); } });
+  if (resetBtn) resetBtn.addEventListener('click', () => { if (view && basePayload) { resetView(basePayload); viewChanged(); $('graph').focus(); } });
+})();
 
 const TOPIC_INFO = {
   algebra:         { title: 'Algebra', desc: 'Linear equations, exponents and factoring with step-by-step visuals and progress tracking.' },
@@ -805,9 +1011,7 @@ $('hintBtn').addEventListener('click', async () => {
     difficulty: current.difficulty
   };
   try {
-    const stream = await streamLLM('/api/hint/stream', payload, (txt) => {
-      $('hint').textContent = txt;
-    });
+    const stream = await streamLLM('/api/hint/stream', payload, streamInto($('hint')));
     if (stream.ok) {
       setMath($('hint'), stream.text);
     } else {
@@ -831,9 +1035,7 @@ $('explainBtn').addEventListener('click', async () => {
   $('explanation').style.display = 'block';
   const payload = { prompt: current.prompt, correct_answer: current.answer };
   try {
-    const stream = await streamLLM('/api/explain/stream', payload, (txt) => {
-      $('explanation').textContent = txt;
-    });
+    const stream = await streamLLM('/api/explain/stream', payload, streamInto($('explanation')));
     if (stream.ok) {
       setMath($('explanation'), stream.text);
     } else {
@@ -864,7 +1066,18 @@ $('submitBtn').addEventListener('click', () => {
     inp.focus();
     return;
   }
-  submit(parseInt(raw, 10));
+  const num = parseFloat(raw);
+  if (isNaN(num)) {
+    $('feedback').textContent = 'Enter a number';
+    $('feedback').className = 'feedback bad';
+    const inp = $('answer');
+    inp.classList.remove('shake');
+    void inp.offsetWidth; /* restart animation */
+    inp.classList.add('shake');
+    inp.focus();
+    return;
+  }
+  submit(num);
 });
 
 $('answer').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('submitBtn').click(); });
@@ -898,6 +1111,7 @@ async function nextQuestion() {
     $('thinking').style.display = 'none';
     $('equation').classList.remove('dim');
     $('submitBtn').disabled = false;
+    if (typeof refreshBubbles === 'function') refreshBubbles();
   }
 }
 
@@ -975,10 +1189,10 @@ async function sendChat() {
   $('chatAnswer').style.display = 'none';
   $('chatNote').textContent = '';
   try {
-    const stream = await streamLLM('/api/llm/chat/stream', { prompt }, (txt) => {
-      $('chatAnswer').textContent = txt;
-      $('chatAnswer').style.display = 'block';
-    });
+    const chatEl = $('chatAnswer');
+    const chatSink = (txt) => { chatEl.textContent = txt; chatEl.style.display = 'block'; };
+    chatSink.__el = chatEl;
+    const stream = await streamLLM('/api/llm/chat/stream', { prompt }, chatSink);
     if (stream.ok) {
       setMath($('chatAnswer'), stream.text);
       $('chatAnswer').style.display = 'block';
@@ -1011,6 +1225,72 @@ $('chatSendBtn').addEventListener('click', sendChat);
 $('chatInput').addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChat(); }
 });
+
+/* ---- suggestion bubbles: topic-aware prompts + quick prompts ---- */
+const QUICK_PROMPTS = [
+  'Explain the solution step by step',
+  'Why is this the answer?',
+  'Give me a similar problem to practice',
+  'What general rule applies here?'
+];
+
+const TOPIC_PROMPTS = {
+  algebra:        ['Explain how to isolate the variable', 'Show me a harder algebra problem', 'Where do students make mistakes in algebra?'],
+  derivatives:    ['Explain the differentiation rule used', 'Give me a chain rule example', 'What does the derivative mean geometrically?'],
+  limits:         ['Explain how to evaluate this limit', 'What is an indeterminate form?', 'Give me a limit with L\u2019Hospital\u2019s rule'],
+  integrals:      ['Explain the antiderivative used', 'What does this integral represent geometrically?', 'Give me an integral by substitution'],
+  linear_algebra: ['Explain how the determinant works', 'Give me a 3\u00D73 determinant example', 'When is a matrix invertible?'],
+  vectors:        ['Explain the dot product geometrically', 'Give me a vector projection example', 'How do I find the angle between vectors?'],
+  sequences:      ['Explain the common difference', 'Give me the nth term formula', 'When is a sequence geometric?'],
+  optimization:   ['Explain finding the vertex', 'How is optimization used in real life?', 'Give me a harder optimization problem'],
+  probability:    ['Explain the counting principle', 'Difference between permutation and combination?', 'Give me a probability word problem'],
+  systems:        ['Explain elimination vs substitution', 'When does a system have no solution?', 'Give me a 3-variable system example'],
+  trig:           ['Explain the unit circle here', 'Give me an exact value table', 'When do I use sine vs cosine?'],
+  polynomials:    ['Explain finding the roots', 'What is the fundamental theorem of algebra?', 'Explain Vieta\u2019s formulas']
+};
+
+function bubbleAsk(text) {
+  if (chatBusy) return;
+  if (!modelAvailable) {
+    $('chatNote').textContent = 'Offline model unavailable \u2014 load the model first, then try again.';
+    return;
+  }
+  $('chatAnswer').scrollIntoView({ block: 'nearest' });
+  $('chatInput').value = text;
+  $('chatInput').dispatchEvent(new Event('input'));
+  sendChat();
+  $('chatInput').scrollIntoView({ block: 'center' });
+}
+
+function makeBubble(text, isTopic) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'bubble' + (isTopic ? ' topic' : '');
+  b.textContent = text;
+  b.addEventListener('click', () => bubbleAsk(text));
+  return b;
+}
+
+function renderBubbles(container, topic, withLabel) {
+  container.textContent = '';
+  if (withLabel) {
+    const lbl = document.createElement('span');
+    lbl.className = 'bubble-label';
+    lbl.textContent = 'Ask AI:';
+    container.appendChild(lbl);
+  }
+  const topicList = TOPIC_PROMPTS[topic] || [];
+  topicList.forEach(t => container.appendChild(makeBubble(t, true)));
+  QUICK_PROMPTS.forEach(t => container.appendChild(makeBubble(t, false)));
+}
+
+function refreshBubbles() {
+  const t = current ? current.topic : topic;
+  renderBubbles($('chatSuggestions'), t, true);
+  renderBubbles($('questionSuggestions'), t, false);
+}
+
+refreshBubbles();
 
 // Optional URL params, e.g. /?topic=integrals&d=hard — handy for sharing
 // a specific view and for automated visual checks.

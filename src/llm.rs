@@ -36,6 +36,76 @@ pub struct LlmQuestion {
     pub hint: String,
 }
 
+/// One curve from an LLM redraw spec: `y = c0 + c1*x + c2*x^2`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RedrawCurve {
+    #[serde(default)]
+    pub c0: f64,
+    #[serde(default)]
+    pub c1: f64,
+    #[serde(default)]
+    pub c2: f64,
+    #[serde(default)]
+    pub label: String,
+}
+
+/// One notable point from an LLM redraw spec.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RedrawPoint {
+    #[serde(default)]
+    pub x: f64,
+    #[serde(default)]
+    pub y: f64,
+    #[serde(default)]
+    pub label: String,
+}
+
+/// Camera window from an LLM redraw spec.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RedrawWindow {
+    #[serde(default)]
+    pub x_min: f64,
+    #[serde(default)]
+    pub x_max: f64,
+    #[serde(default)]
+    pub y_min: f64,
+    #[serde(default)]
+    pub y_max: f64,
+}
+
+/// Validated plot spec returned by [`LlmClient::redraw`].
+#[derive(Debug, Clone, Deserialize)]
+pub struct RedrawSpec {
+    #[serde(default)]
+    curves: Vec<RedrawCurve>,
+    #[serde(default)]
+    points: Vec<RedrawPoint>,
+    #[serde(default)]
+    window: Option<RedrawWindow>,
+    #[serde(default)]
+    note: String,
+}
+
+impl RedrawSpec {
+    pub fn curves(&self) -> &[RedrawCurve] {
+        &self.curves
+    }
+
+    pub fn points(&self) -> &[RedrawPoint] {
+        &self.points
+    }
+
+    pub fn window(&self) -> Option<(f64, f64, f64, f64)> {
+        self.window
+            .as_ref()
+            .map(|w| (w.x_min, w.x_max, w.y_min, w.y_max))
+    }
+
+    pub fn note(&self) -> &str {
+        &self.note
+    }
+}
+
 /// Message sent from worker threads back to the caller.
 enum WorkerOutput {
     /// Model loaded successfully.
@@ -286,6 +356,39 @@ the student toward the solution method without revealing the answer.";
         } else {
             Some(trimmed)
         }
+    }
+
+    /// Ask the model to redraw an unclear solution step as a visual graph.
+    /// The model replies with a strict JSON plot spec (quadratic curves,
+    /// notable points, camera window, short note) which we validate loosely
+    /// here — the HTTP layer applies stricter sanitization.
+    pub async fn redraw(
+        &self,
+        question: &str,
+        topic: Option<Topic>,
+        difficulty: Option<Difficulty>,
+        unclear: &str,
+    ) -> Option<RedrawSpec> {
+        const SYSTEM: &str = "\
+You are a friendly math teacher. The student does not understand one step of \
+a solution. Redraw that step visually. Respond with ONLY a single JSON object, \
+no markdown, no code fences, no extra text. \
+JSON schema: {\"curves\":[{\"c0\": number, \"c1\": number, \"c2\": number, \"label\": string}], \"points\":[{\"x\": number, \"y\": number, \"label\": string}], \"window\":{\"x_min\": number, \"x_max\": number, \"y_min\": number, \"y_max\": number}, \"note\": string}. \
+Each curve is drawn as y = c0 + c1*x + c2*x^2. \
+Use 1 to 4 curves, all finite numbers, x_min < x_max and y_min < y_max. \
+Keep the note under 200 characters in plain ASCII, explaining what the \
+drawing shows about the unclear step.";
+        let topic_str = topic.map(Self::topic_name).unwrap_or("math");
+        let diff_str = difficulty.map(Self::difficulty_name).unwrap_or("medium");
+        let user = format!(
+            "Topic: {topic_str}, difficulty: {diff_str}. \
+Question: {question} \
+The student does not understand this step: {unclear} \
+Create a small graph that makes this step visually clear. Respond with only the JSON object."
+        );
+        let text = strip_think(&self.chat(SYSTEM, &user).await?);
+        let json = extract_json_object(&text)?;
+        serde_json::from_str(&json).ok()
     }
 
     /// Ask the model for a step-by-step explanation of the solution.
