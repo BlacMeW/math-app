@@ -902,6 +902,7 @@ name = "math-app"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "futures-core",
  "llama-cpp-2",
  "rand",
  "serde",

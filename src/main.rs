@@ -1,12 +1,16 @@
 use std::sync::Arc;
 
 use axum::{
+    body::Body,
     extract::State,
     http::StatusCode,
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
+use llm::Chunk;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use tower_http::services::ServeDir;
@@ -270,6 +274,90 @@ is placed in the models/ folder (see the setup note at the top), then try again.
     .into_response()
 }
 
+/// Turn a chunk receiver into an SSE response body.
+fn sse_response(rx: tokio::sync::mpsc::Receiver<Chunk>) -> Response {
+    let stream = ChunkSseStream(rx);
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .header("cache-control", "no-cache")
+        .body(Body::from_stream(stream))
+        .expect("valid SSE response")
+}
+
+/// Adapts the LLM chunk receiver straight into an SSE byte stream, so we
+/// don't need an extra stream-utility crate for this one small mapping.
+struct ChunkSseStream(tokio::sync::mpsc::Receiver<Chunk>);
+
+impl futures_core::stream::Stream for ChunkSseStream {
+    type Item = Result<axum::body::Bytes, std::convert::Infallible>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.get_mut().0.poll_recv(cx) {
+            Poll::Ready(Some(Chunk::Text(t))) => Poll::Ready(Some(Ok(axum::body::Bytes::from(
+                format!("data: {}\n\n", serde_json::json!({"t": t})),
+            )))),
+            Poll::Ready(Some(Chunk::Done(false))) => Poll::Ready(Some(Ok(axum::body::Bytes::from_static(
+                b"event: unavailable\ndata: {}\n\n",
+            )))),
+            Poll::Ready(Some(Chunk::Done(true))) => Poll::Ready(Some(Ok(axum::body::Bytes::from_static(
+                b"event: done\ndata: {}\n\n",
+            )))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+async fn chat_stream(State(state): State<AppState>, Json(req): Json<ChatReq>) -> Response {
+    let prompt = req.prompt.trim();
+    if prompt.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "empty prompt"})),
+        )
+            .into_response();
+    }
+    if prompt.chars().count() > 2000 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "prompt too long (max 2000 characters)"})),
+        )
+            .into_response();
+    }
+    match state.llm.chat_stream_prompt(prompt) {
+        Some(rx) => sse_response(rx),
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": "llm worker unavailable"})),
+        )
+            .into_response(),
+    }
+}
+
+async fn explain_stream(State(state): State<AppState>, Json(req): Json<ExplainReq>) -> Response {
+    match state.llm.explain_stream(&req.prompt, req.correct_answer) {
+        Some(rx) => sse_response(rx),
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": "llm worker unavailable"})),
+        )
+            .into_response(),
+    }
+}
+
+async fn hint_stream(State(state): State<AppState>, Json(req): Json<HintReq>) -> Response {
+    let topic = req.topic.as_deref().and_then(Topic::parse);
+    let difficulty = req.difficulty.as_deref().and_then(Difficulty::parse);
+    match state.llm.hint_stream(&req.prompt, topic, difficulty) {
+        Some(rx) => sse_response(rx),
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": "llm worker unavailable"})),
+        )
+            .into_response(),
+    }
+}
+
 async fn new_question(
     State(_state): State<AppState>,
     Json(req): Json<NewQuestionReq>,
@@ -392,9 +480,12 @@ fn router(state: AppState) -> Router {
         .route("/api/question", post(new_question))
         .route("/api/llm/question", post(llm_question))
         .route("/api/llm/chat", post(chat))
+        .route("/api/llm/chat/stream", post(chat_stream))
         .route("/api/llm/status", get(llm_status))
         .route("/api/hint", post(hint))
+        .route("/api/hint/stream", post(hint_stream))
         .route("/api/explain", post(explain))
+        .route("/api/explain/stream", post(explain_stream))
         .route("/api/answer", post(answer))
         .route("/api/stats", get(stats))
         .route("/api/plot", post(plot::plot))
@@ -737,5 +828,42 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn chat_stream_rejects_empty_prompt() {
+        let app = router(test_app().await);
+        let res = app
+            .oneshot(
+                Request::post("/api/llm/chat/stream")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"prompt":"  "}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn chat_stream_returns_sse_headers() {
+        let app = router(test_app().await);
+        let res = app
+            .oneshot(
+                Request::post("/api/llm/chat/stream")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"prompt":"hello"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        // Headers must come back immediately with an SSE content type.
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()["content-type"],
+            "text/event-stream"
+        );
+        // The body stays open (model loading); close the response via drop.
+        drop(res);
     }
 }
