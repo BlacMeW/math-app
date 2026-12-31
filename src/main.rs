@@ -846,6 +846,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn answer_response_includes_daily_progress() {
+        let app = router(test_app().await);
+        let res = app
+            .oneshot(
+                Request::post("/api/answer")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"prompt":"3x = 12","difficulty":"easy","answer":4,"correct_answer":4}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), 100_000)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["stats"]["daily"]["correct"], 1);
+        assert_eq!(body["stats"]["daily"]["goal"], 10);
+        assert_eq!(body["stats"]["daily"]["total"], 1);
+    }
+
+    #[tokio::test]
     async fn decimal_answer_is_graded_wrong() {
         let app = router(test_app().await);
         let res = app

@@ -9,6 +9,16 @@ use serde::Serialize;
 #[derive(Clone)]
 pub struct Db(pub sqlx::SqlitePool);
 
+/// Number of correct answers needed per day to hit the daily goal.
+pub const DAILY_GOAL: u64 = 10;
+
+#[derive(Debug, Serialize)]
+pub struct DailyProgress {
+    pub goal: u64,
+    pub total: u64,
+    pub correct: u64,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Stats {
     pub total: u64,
@@ -17,6 +27,7 @@ pub struct Stats {
     pub by_difficulty: Vec<DifficultyStats>,
     pub by_topic: Vec<TopicStats>,
     pub recent: Vec<AttemptRow>,
+    pub daily: DailyProgress,
 }
 
 #[derive(Debug, Serialize)]
@@ -234,6 +245,21 @@ impl Db {
         Ok(Some(card))
     }
 
+    /// Correct answers recorded today (UTC day), for the daily goal bar.
+    pub async fn daily_progress(&self) -> Result<DailyProgress, sqlx::Error> {
+        let (total, correct) = sqlx::query_as::<_, (i64, i64)>(
+            "SELECT COUNT(*), COALESCE(SUM(correct), 0) FROM attempts
+             WHERE date(created_at) = date('now')",
+        )
+        .fetch_one(&self.0)
+        .await?;
+        Ok(DailyProgress {
+            goal: DAILY_GOAL,
+            total: total as u64,
+            correct: correct as u64,
+        })
+    }
+
     pub async fn stats(&self) -> Result<Stats, sqlx::Error> {
         let (total, correct) = sqlx::query_as::<_, (i64, i64)>(
             "SELECT COUNT(*), COALESCE(SUM(correct), 0) FROM attempts",
@@ -265,6 +291,8 @@ impl Db {
             )
             .fetch_all(&self.0)
             .await?;
+
+        let daily = self.daily_progress().await?;
 
         let total = total as u64;
         let correct = correct as u64;
@@ -308,6 +336,7 @@ impl Db {
                 )
                 .collect(),
             total,
+            daily,
         })
     }
 }
@@ -325,5 +354,25 @@ fn d_str(d: Difficulty) -> &'static str {
         Difficulty::Easy => "easy",
         Difficulty::Medium => "medium",
         Difficulty::Hard => "hard",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn daily_progress_counts_today() {
+        let db = Db::open("sqlite::memory:").await.unwrap();
+        db.record(Difficulty::Easy, "algebra", "3x = 12", 4, 4, true)
+            .await
+            .unwrap();
+        db.record(Difficulty::Easy, "algebra", "2x = 8", 4, 5, false)
+            .await
+            .unwrap();
+        let daily = db.daily_progress().await.unwrap();
+        assert_eq!(daily.total, 2);
+        assert_eq!(daily.correct, 1);
+        assert_eq!(daily.goal, DAILY_GOAL);
     }
 }

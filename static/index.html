@@ -149,6 +149,8 @@
   .stat.s-green .num { color: var(--ok); }
   .stat.s-amber .num { color: var(--amber); }
   .stat .label { font-size: .7rem; color: var(--muted); text-transform: uppercase; letter-spacing: .08em; margin-top: 4px; }
+  .mastery-bar { background: rgba(255, 255, 255, 0.1); height: 8px; border-radius: 6px; overflow: hidden; margin-top: 6px; min-width: 80px; }
+  .mastery-fill { height: 100%; background: linear-gradient(90deg, var(--accent), #7ef0c4); border-radius: 6px; transition: width 0.4s ease; }
 
   h2 { font-size: .95rem; margin-bottom: .75rem; color: var(--muted); }
 
@@ -335,6 +337,10 @@
         <button class="primary" id="submitBtn">Check answer</button>
       </div>
       <div class="feedback" id="feedback"></div>
+      <div class="actions" id="wrongActions" style="display:none">
+        <button class="primary" id="retryBtn">🔁 Try again</button>
+        <button class="ghost" id="nextBtn">Next question ➡️</button>
+      </div>
       <div class="hint" id="hint"></div>
       <div class="explanation" id="explanation"></div>
     </div>
@@ -364,6 +370,10 @@
         <div class="stat s-green"><div class="num" id="statAcc">0%</div><div class="label">Accuracy</div></div>
         <div class="stat s-amber"><div class="num" id="statStreak">0</div><div class="label">🔥 Streak</div></div>
       </div>
+      <div id="dailyGoalBox" style="margin-top:14px">
+        <div style="font-size:0.85rem;color:var(--muted)">Daily goal: <span id="dailyGoalText">0 / 10</span> correct</div>
+        <div class="mastery-bar"><div class="mastery-fill" id="dailyGoalFill" style="width:0%"></div></div>
+      </div>
       <div style="height:16px"></div>
       <table>
         <thead><tr><th>Question</th><th>Your answer</th><th>Result</th></tr></thead>
@@ -371,8 +381,8 @@
       </table>
       <div style="height:16px"></div>
       <table>
-        <thead><tr><th>Topic</th><th>Attempts</th><th>Correct</th><th>% correct</th><th></th></tr></thead>
-        <tbody id="byTopic"><tr><td colspan="5" style="color:var(--muted)">No topic data yet</td></tr></tbody>
+        <thead><tr><th>Topic</th><th>Attempts</th><th>Correct</th><th>% correct</th><th>Mastery</th><th></th></tr></thead>
+        <tbody id="byTopic"><tr><td colspan="6" style="color:var(--muted)">No topic data yet</td></tr></tbody>
       </table>
     </div>
 
@@ -1160,6 +1170,7 @@ async function enterReview() {
 function showReviewCard(card) {
   $('hint').textContent = ''; $('answer').value = '';
   $('explanation').textContent = ''; $('explanation').style.display = 'none';
+  $('wrongActions').style.display = 'none';
   hideVisual();
   $('equation').classList.remove('dim');
   setMath($('equation'), card.prompt);
@@ -1221,10 +1232,20 @@ async function exitReview() {
 
 $('reviewBtn').addEventListener('click', () => { if (!reviewMode) enterReview(); });
 
+$('retryBtn').addEventListener('click', () => {
+  $('wrongActions').style.display = 'none';
+  $('answer').value = ''; $('answer').focus();
+});
+$('nextBtn').addEventListener('click', () => {
+  $('wrongActions').style.display = 'none';
+  nextQuestion();
+});
+
 async function nextQuestion() {
   busy = true;
   $('hint').textContent = ''; $('answer').value = '';
   $('explanation').textContent = ''; $('explanation').style.display = 'none';
+  $('wrongActions').style.display = 'none';
   hideVisual();
   $('explainBtn').disabled = true;
   $('submitBtn').disabled = true;
@@ -1275,10 +1296,11 @@ async function submit(given) {
     } else {
       $('feedback').textContent = 'Not quite — the answer was ' + current.answer;
       $('feedback').className = 'feedback bad';
+      $('wrongActions').style.display = '';
       refreshReview();
     }
     renderStats(data.stats);
-    await nextQuestion();
+    if (data.correct) await nextQuestion();
   } catch {
     $('feedback').textContent = 'Network error — try again';
     $('feedback').className = 'feedback bad';
@@ -1296,15 +1318,22 @@ function renderStats(stats) {
     if (row.correct) streak++; else break;
   }
   $('statStreak').textContent = streak;
+  const dg = stats.daily;
+  if (dg) {
+    $('dailyGoalText').textContent = dg.correct + ' / ' + dg.goal + ' correct';
+    $('dailyGoalFill').style.width = Math.min(100, (dg.correct / dg.goal) * 100) + '%';
+  }
   const topicBody = $('byTopic');
   topicBody.innerHTML = '';
   if (!stats.by_topic || stats.by_topic.length === 0) {
-    topicBody.innerHTML = '<tr><td colspan="5" style="color:var(--muted)">No topic data yet</td></tr>';
+    topicBody.innerHTML = '<tr><td colspan="6" style="color:var(--muted)">No topic data yet</td></tr>';
   } else {
     for (const t of stats.by_topic) {
       const tr = document.createElement('tr');
+      const mastery = Math.round(t.accuracy_pct * Math.min(1, t.total / 5));
       tr.innerHTML = '<td></td><td>' + t.total + '</td><td>' + t.correct +
-        '</td><td>' + t.accuracy_pct + '%</td><td></td>';
+        '</td><td>' + t.accuracy_pct + '%</td><td><div class="mastery-bar"><div class="mastery-fill" style="width:' +
+        mastery + '%"></div></div></td><td></td>';
       tr.children[0].textContent = (TOPIC_INFO[t.topic] && TOPIC_INFO[t.topic].title) || t.topic;
       const btn = document.createElement('button');
       btn.textContent = 'Practice';
@@ -1313,7 +1342,7 @@ function renderStats(stats) {
         const rowBtn = document.querySelector('#topicRow button[data-t="' + t.topic + '"]');
         if (rowBtn) rowBtn.click(); else topic = t.topic;
       });
-      tr.children[4].appendChild(btn);
+      tr.children[5].appendChild(btn);
       topicBody.appendChild(tr);
     }
   }
