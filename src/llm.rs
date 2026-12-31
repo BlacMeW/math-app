@@ -150,7 +150,10 @@ enum WorkerInput {
 #[derive(Clone)]
 pub struct LlmClient {
     tx: Option<mpsc::Sender<WorkerInput>>,
-    ready: Arc<OnceLock<()>>,
+    /// Set by the worker when it finishes trying to load the model:
+    /// `Ok(())` = ready to serve, `Err(reason)` = load failed (callers
+    /// degrade to the rule-based fallback immediately instead of polling).
+    ready: Arc<OnceLock<Result<(), String>>>,
     model_path: String,
 }
 
@@ -172,6 +175,13 @@ impl LlmClient {
         let (tx, rx) = mpsc::channel::<WorkerInput>();
         let ready = Arc::new(OnceLock::new());
         let ready_for_thread = Arc::clone(&ready);
+
+        // Fail fast before the worker even starts: backend init can take a
+        // while, so a missing file would otherwise not be reported for a
+        // while. The worker re-checks below (a file can appear later).
+        if !std::path::Path::new(&model_path).exists() {
+            let _ = ready.set(Err(format!("model file not found: {model_path}")));
+        }
 
         let path_clone = model_path.clone();
         std::thread::Builder::new()
@@ -229,14 +239,16 @@ impl LlmClient {
 
         let result = tokio::task::spawn_blocking(move || {
             // The model may still be loading (2.6 GB file takes a while).
-            // Wait up to 3 minutes for it to become ready.
+            // Wait up to 3 minutes for it to become ready; if the worker
+            // reports a load failure, degrade immediately instead.
             for _ in 0..1800 {
-                if ready.get().is_some() {
-                    break;
+                match ready.get() {
+                    Some(Ok(())) => break,
+                    Some(Err(_)) => return None,
+                    _ => std::thread::sleep(Duration::from_millis(100)),
                 }
-                std::thread::sleep(Duration::from_millis(100));
             }
-            if ready.get().is_none() {
+            if !matches!(ready.get(), Some(Ok(()))) {
                 return None;
             }
             let (reply_tx, reply_rx) = mpsc::channel();
@@ -272,14 +284,19 @@ impl LlmClient {
             .name("llm-stream".to_string())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
-                // Wait up to 3 minutes for the model to finish loading.
+                // Wait up to 3 minutes for the model to finish loading;
+                // if the worker reports a load failure, stop immediately.
                 for _ in 0..1800 {
-                    if ready.get().is_some() {
-                        break;
+                    match ready.get() {
+                        Some(Ok(())) => break,
+                        Some(Err(_)) => {
+                            let _ = tok_tx.blocking_send(Chunk::Done(false));
+                            return;
+                        }
+                        _ => std::thread::sleep(Duration::from_millis(100)),
                     }
-                    std::thread::sleep(Duration::from_millis(100));
                 }
-                if ready.get().is_none() {
+                if !matches!(ready.get(), Some(Ok(()))) {
                     let _ = tok_tx.blocking_send(Chunk::Done(false));
                     return;
                 }
@@ -493,20 +510,28 @@ fn strip_think(text: &str) -> String {
 
 /// Long-running worker thread: loads the model once, then serves chat
 /// requests sequentially. Reports load success/failure via `ready`.
-fn worker_loop(model_path: String, rx: mpsc::Receiver<WorkerInput>, ready: Arc<OnceLock<()>>) {
+fn worker_loop(
+    model_path: String,
+    rx: mpsc::Receiver<WorkerInput>,
+    ready: Arc<OnceLock<Result<(), String>>>,
+) {
+    // Check the model file first: backend init can take a while, and a
+    // missing file is a cheap, definitive failure.
+    if !std::path::Path::new(&model_path).exists() {
+        eprintln!("[llm] model file not found: {model_path}");
+        let _ = ready.set(Err(format!("model file not found: {model_path}")));
+        return;
+    }
+
     // Initialize the llama.cpp backend once per process.
     let backend = match LlamaBackend::init() {
         Ok(b) => b,
         Err(e) => {
             eprintln!("[llm] backend init failed: {e}");
+            let _ = ready.set(Err(format!("backend init failed: {e}")));
             return;
         }
     };
-
-    if !std::path::Path::new(&model_path).exists() {
-        eprintln!("[llm] model file not found: {model_path}");
-        return;
-    }
 
     // Offload all layers to the GPU (Metal on macOS) where possible.
     let model_params = LlamaModelParams::default().with_n_gpu_layers(99);
@@ -514,12 +539,13 @@ fn worker_loop(model_path: String, rx: mpsc::Receiver<WorkerInput>, ready: Arc<O
         Ok(m) => m,
         Err(e) => {
             eprintln!("[llm] model load failed: {e}");
+            let _ = ready.set(Err(format!("model load failed: {e}")));
             return;
         }
     };
 
     eprintln!("[llm] model loaded: {model_path}");
-    let _ = ready.set(());
+    let _ = ready.set(Ok(()));
 
     // NOTE: no context is kept here. Each chat request gets a *fresh*
     // LlamaContext (KV cache included) so a new prompt always starts from a
@@ -886,20 +912,17 @@ mod tests {
 
     #[tokio::test]
     async fn missing_model_file_returns_none() {
-        // A non-existent GGUF path → worker thread reports failure → all
-        // calls must degrade to None (rule-based fallback).
+        // A non-existent GGUF path → worker thread reports the failure via
+        // `ready` almost immediately → chat() degrades to None right away
+        // instead of polling for the full 3-minute load window.
         let client = LlmClient::new("/nonexistent/nanbeige.gguf".to_string());
-        // The ready-wait inside chat() polls for 3 minutes; to keep the test
-        // fast we instead verify the worker never signals readiness by
-        // exercising the public API through a short-circuited path:
-        // send a chat and cancel after a brief wait.
+        // The worker signals failure within milliseconds, so the 300 ms
+        // timeout below is generous; a timeout now means the fast-failure
+        // contract regressed and must fail the test.
         let fut = client.hint("2+2", None, None);
-        let result = tokio::time::timeout(Duration::from_millis(300), fut).await;
-        // Either it timed out (model never loads) or returned None quickly.
-        // Both indicate graceful degradation.
-        match result {
-            Ok(v) => assert!(v.is_none()),
-            Err(_) => { /* timed out while waiting for model — acceptable */ }
-        }
+        let result = tokio::time::timeout(Duration::from_millis(300), fut)
+            .await
+            .expect("chat() must degrade to None within 300 ms when the model file is missing");
+        assert!(result.is_none());
     }
 }
