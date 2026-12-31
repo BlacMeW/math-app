@@ -152,6 +152,43 @@
   .mastery-bar { background: rgba(255, 255, 255, 0.1); height: 8px; border-radius: 6px; overflow: hidden; margin-top: 6px; min-width: 80px; }
   .mastery-fill { height: 100%; background: linear-gradient(90deg, var(--accent), #7ef0c4); border-radius: 6px; transition: width 0.4s ease; }
 
+  /* 7-day activity chart */
+  #weekChart { display: flex; align-items: flex-end; gap: 8px; height: 70px; margin-top: 6px; }
+  .week-col { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 100%; }
+  .week-bar { width: 100%; min-height: 3px; background: linear-gradient(180deg, var(--accent), #7ef0c4); border-radius: 4px 4px 0 0; transition: height 0.4s ease; }
+  .week-bar.empty { background: rgba(255,255,255,0.08); }
+  .week-bar.done { background: linear-gradient(180deg, var(--amber), var(--ok)); }
+  .week-label { font-size: .62rem; color: var(--muted); margin-top: 4px; font-family: var(--mono); }
+  .week-empty { color: var(--muted); font-size: .85rem; align-self: center; }
+
+  /* Achievement toasts + confetti */
+  .toast {
+    position: fixed; top: 24px; left: 50%; transform: translateX(-50%) translateY(-8px);
+    background: linear-gradient(135deg, #1e293b, #0f172a);
+    border: 1px solid var(--amber); color: #fff; border-radius: 12px;
+    padding: 12px 20px; font-weight: 600; font-size: 0.95rem; z-index: 1000;
+    box-shadow: 0 8px 30px rgba(0,0,0,0.45); opacity: 0;
+    animation: toast-in 0.3s ease forwards, toast-out 0.4s ease 2.8s forwards;
+    pointer-events: none;
+  }
+  @keyframes toast-in { to { opacity: 1; transform: translateX(-50%) translateY(0); } }
+  @keyframes toast-out { to { opacity: 0; transform: translateX(-50%) translateY(-8px); } }
+  .confetti {
+    position: fixed; top: -12px; width: 8px; height: 8px; border-radius: 2px;
+    z-index: 999; pointer-events: none; animation: confetti-fall linear forwards;
+  }
+  @keyframes confetti-fall {
+    to { transform: translateY(105vh) rotate(720deg); opacity: 0.6; }
+  }
+
+  /* Keyboard shortcut hint */
+  .kbd-hint { margin-top: 6px; font-size: .72rem; color: var(--muted); font-family: var(--mono); }
+  .kbd-hint kbd {
+    display: inline-block; padding: 1px 5px; border: 1px solid var(--border-soft);
+    border-bottom-width: 2px; border-radius: 4px; font-family: var(--mono); font-size: .7rem;
+    background: rgba(255,255,255,0.05);
+  }
+
   h2 { font-size: .95rem; margin-bottom: .75rem; color: var(--muted); }
 
   table { width: 100%; border-collapse: collapse; font-size: .85rem; }
@@ -336,6 +373,7 @@
         <button class="ghost" id="explainBtn" disabled>Explain</button>
         <button class="primary" id="submitBtn">Check answer</button>
       </div>
+      <div class="kbd-hint"><kbd>N</kbd> next · <kbd>H</kbd> hint · <kbd>E</kbd> explain · <kbd>R</kbd> review · <kbd>/</kbd> answer · <kbd>[</kbd> <kbd>]</kbd> topic · <kbd>1</kbd>–<kbd>3</kbd> difficulty</div>
       <div class="feedback" id="feedback"></div>
       <div class="actions" id="wrongActions" style="display:none">
         <button class="primary" id="retryBtn">🔁 Try again</button>
@@ -373,6 +411,10 @@
       <div id="dailyGoalBox" style="margin-top:14px">
         <div style="font-size:0.85rem;color:var(--muted)">Daily goal: <span id="dailyGoalText">0 / 10</span> correct</div>
         <div class="mastery-bar"><div class="mastery-fill" id="dailyGoalFill" style="width:0%"></div></div>
+      </div>
+      <div id="weekChartBox" style="margin-top:14px">
+        <div style="font-size:0.85rem;color:var(--muted)">Last 7 days</div>
+        <div id="weekChart"></div>
       </div>
       <div style="height:16px"></div>
       <table>
@@ -498,7 +540,11 @@ let current = null;
 let difficulty = 'easy';
 let topic = 'algebra';
 let busy = false;
+let lastStats = null;
 let currentVisual = null;
+let wrongAttempts = 0;  // consecutive wrong submissions for the current question
+let pendingVisual = null;  // visual for the loaded question, shown only after it is answered
+let answered = false;      // whether the current question has been answered
 let redrawBusy = false;
 let originalVisual = null;
 let reviewMode = false;   // true while a spaced-repetition card is on screen
@@ -869,7 +915,7 @@ function showVisual(payload) {
     const rb = document.createElement('button');
     rb.type = 'button';
     rb.className = 'redraw-btn';
-    rb.textContent = '\U0001F3A8';
+    rb.textContent = '\u{1F3A8}';
     rb.title = '\u1017\u1031\u1012\u103d\u103a\u1010\u103d\u103a\u1038\u1015\u103c\u1031\u103a\u1015\u103b\u102f \u1005\u1031\u1038\u1015\u103c\u1010\u103d\u1004\u103a\u102d\u102f\u1015\u103c\u1031\u103a\u1015\u103b\u102f \u1015\u102d\u101d\u1031\u102c\u1038\u1015\u103b\u101e\u1031\u1037\u1019\u103b\u103a\u1036\u1015\u103d\u1004\u103a\u102d\u1015\u103c\u1031\u103a\u1015\u103b\u102f';
     rb.addEventListener('click', () => redrawVisual(s.text));
     div.appendChild(rb);
@@ -1026,7 +1072,9 @@ document.querySelectorAll('.difficulty button[data-d]').forEach(btn => {
   });
 });
 
-// Keyboard shortcuts: [ / ] cycles topics, 1/2/3 sets difficulty.
+// Keyboard shortcuts: [ / ] cycles topics, 1/2/3 sets difficulty,
+// n = next question, h = hint, e = explain, r = review, / = focus answer,
+// Enter after a correct review answer = next card.
 document.addEventListener('keydown', (e) => {
   const t = e.target.tagName;
   if (t === 'INPUT' || t === 'TEXTAREA' || e.target.id === 'graph') return;
@@ -1043,6 +1091,19 @@ document.addEventListener('keydown', (e) => {
     const d = { '1': 'easy', '2': 'medium', '3': 'hard' }[e.key];
     const btn = document.querySelector(`.difficulty button[data-d="${d}"]`);
     if (btn) btn.click();
+  } else if (e.key === 'n') {
+    if (!busy && !reviewMode) { $('feedback').textContent = ''; $('feedback').className = 'feedback'; nextQuestion(); }
+  } else if (e.key === 'h') {
+    if (!$('hintBtn').disabled) $('hintBtn').click();
+  } else if (e.key === 'e') {
+    if (!$('explainBtn').disabled) $('explainBtn').click();
+  } else if (e.key === 'r') {
+    if (!reviewMode) $('reviewBtn').click();
+  } else if (e.key === '/') {
+    e.preventDefault();
+    $('answer').focus();
+  } else if (e.key === 'Enter') {
+    if (!busy && $('feedback').className === 'feedback ok' && $('answer').value.trim() !== '') $('submitBtn').click();
   }
 });
 
@@ -1233,19 +1294,24 @@ async function exitReview() {
 $('reviewBtn').addEventListener('click', () => { if (!reviewMode) enterReview(); });
 
 $('retryBtn').addEventListener('click', () => {
+  $('feedback').textContent = ''; $('feedback').className = 'feedback';
   $('wrongActions').style.display = 'none';
   $('answer').value = ''; $('answer').focus();
 });
 $('nextBtn').addEventListener('click', () => {
+  $('feedback').textContent = ''; $('feedback').className = 'feedback';
   $('wrongActions').style.display = 'none';
   nextQuestion();
 });
 
 async function nextQuestion() {
   busy = true;
+  wrongAttempts = 0;
+  answered = false;
   $('hint').textContent = ''; $('answer').value = '';
   $('explanation').textContent = ''; $('explanation').style.display = 'none';
   $('wrongActions').style.display = 'none';
+  pendingVisual = null;
   hideVisual();
   $('explainBtn').disabled = true;
   $('submitBtn').disabled = true;
@@ -1261,10 +1327,9 @@ async function nextQuestion() {
     const data = await res.json();
     current = data.question;
     setMath($('equation'), current.prompt);
-    try {
-      if (data.visual) showVisual(data.visual); else hideVisual();
-    } catch (e) { hideVisual(); }
-    $('explainBtn').disabled = false;
+    // Visual stays hidden until the question is answered.
+    pendingVisual = data.visual || null;
+    $('explainBtn').disabled = true;
   } finally {
     busy = false;
     $('thinking').style.display = 'none';
@@ -1290,11 +1355,22 @@ async function submit(given) {
       })
     });
     const data = await res.json();
+    answered = true;
+    $('explainBtn').disabled = false;
+    // Now that the question has been answered, the graph/steps may appear.
+    try {
+      if (pendingVisual) showVisual(pendingVisual);
+    } catch (e) { /* a broken visual must not block answering */ }
     if (data.correct) {
       $('feedback').textContent = 'Correct! 🎉';
       $('feedback').className = 'feedback ok';
     } else {
-      $('feedback').textContent = 'Not quite — the answer was ' + current.answer;
+      wrongAttempts += 1;
+      if (wrongAttempts >= 2) {
+        $('feedback').textContent = 'Not quite — the answer was ' + current.answer;
+      } else {
+        $('feedback').textContent = 'Not quite — try again.';
+      }
       $('feedback').className = 'feedback bad';
       $('wrongActions').style.display = '';
       refreshReview();
@@ -1309,20 +1385,98 @@ async function submit(given) {
 
 const RECENT_EMPTY = '<tr><td colspan="3" style="color:var(--muted)">Answer a question and your history will appear here ✏️</td></tr>';
 
+function renderWeekChart(history, goal) {
+  const chart = $('weekChart');
+  chart.textContent = '';
+  if (!history || history.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'week-empty';
+    empty.textContent = 'Answer a question and your last 7 days will appear here 📊';
+    chart.appendChild(empty);
+    return;
+  }
+  const max = Math.max(goal || 1, 1);
+  const days = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];
+  for (const d of history) {
+    const col = document.createElement('div');
+    col.className = 'week-col';
+    const bar = document.createElement('div');
+    bar.className = 'week-bar';
+    const h = Math.round(Math.min(d.correct / max, 1) * 100);
+    bar.style.height = (h > 0 ? Math.max(h, 5) : 0) + '%';
+    if (d.total === 0) bar.classList.add('empty');
+    else if (d.correct >= max) bar.classList.add('done');
+    const date = new Date(d.day + 'T00:00:00Z');
+    bar.title = d.day + ': ' + d.correct + '/' + d.total + ' correct';
+    const label = document.createElement('div');
+    label.className = 'week-label';
+    label.textContent = days[date.getUTCDay()];
+    col.appendChild(bar);
+    col.appendChild(label);
+    chart.appendChild(col);
+  }
+}
+
+function showToast(text) {
+  const toast = document.createElement('div');
+  toast.className = 'toast';
+  toast.textContent = text;
+  document.body.appendChild(toast);
+  setTimeout(() => toast.remove(), 3400);
+}
+
+function confettiBurst() {
+  const colors = ['#38bdf8', '#34d399', '#fbbf24', '#f87171', '#a78bfa'];
+  for (let i = 0; i < 24; i++) {
+    const bit = document.createElement('div');
+    bit.className = 'confetti';
+    bit.style.left = (Math.random() * 100) + 'vw';
+    bit.style.background = colors[Math.floor(Math.random() * colors.length)];
+    bit.style.animationDuration = (1.6 + Math.random() * 1.4) + 's';
+    bit.style.animationDelay = (Math.random() * 0.4) + 's';
+    document.body.appendChild(bit);
+    setTimeout(() => bit.remove(), 3600);
+  }
+}
+
+function celebrate(stats) {
+  if (!stats || !lastStats) return;
+  const messages = [];
+  const prevStreak = lastStats ? (lastStats.streak || 0) : 0;
+  for (const m of [5, 10, 20]) {
+    if ((stats.streak || 0) >= m && prevStreak < m) {
+      messages.push('🔥 ' + m + '-answer streak! Keep it up');
+    }
+  }
+  const dg = stats.daily;
+  const prevDg = lastStats ? lastStats.daily : null;
+  if (dg && prevDg && prevDg.correct < dg.goal && dg.correct >= dg.goal) {
+    messages.push('🎯 Daily goal reached — nice work!');
+  }
+  if (messages.length > 0) {
+    const seen = new Set();
+    for (const m of messages) {
+      if (seen.has(m)) continue;
+      seen.add(m);
+      showToast(m);
+    }
+    confettiBurst();
+  }
+}
+
 function renderStats(stats) {
+  celebrate(stats);
+  lastStats = stats;
   $('statTotal').textContent = stats.total;
   $('statCorrect').textContent = stats.correct;
   $('statAcc').textContent = stats.accuracy_pct + '%';
-  let streak = 0;
-  for (const row of stats.recent) {
-    if (row.correct) streak++; else break;
-  }
-  $('statStreak').textContent = streak;
+  $('statStreak').textContent = stats.streak;
   const dg = stats.daily;
   if (dg) {
-    $('dailyGoalText').textContent = dg.correct + ' / ' + dg.goal + ' correct';
+    $('dailyGoalText').textContent = dg.correct + ' / ' + dg.goal;
     $('dailyGoalFill').style.width = Math.min(100, (dg.correct / dg.goal) * 100) + '%';
   }
+  renderWeekChart(stats.history, dg ? dg.goal : 10);
   const topicBody = $('byTopic');
   topicBody.innerHTML = '';
   if (!stats.by_topic || stats.by_topic.length === 0) {

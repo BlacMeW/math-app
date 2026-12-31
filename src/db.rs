@@ -19,15 +19,25 @@ pub struct DailyProgress {
     pub correct: u64,
 }
 
+/// Attempts per day for one day of the 7-day activity chart.
+#[derive(Debug, Serialize)]
+pub struct DayActivity {
+    pub day: String,
+    pub total: u64,
+    pub correct: u64,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Stats {
     pub total: u64,
     pub correct: u64,
     pub accuracy_pct: f64,
+    pub streak: u64,
     pub by_difficulty: Vec<DifficultyStats>,
     pub by_topic: Vec<TopicStats>,
     pub recent: Vec<AttemptRow>,
     pub daily: DailyProgress,
+    pub history: Vec<DayActivity>,
 }
 
 #[derive(Debug, Serialize)]
@@ -245,11 +255,11 @@ impl Db {
         Ok(Some(card))
     }
 
-    /// Correct answers recorded today (UTC day), for the daily goal bar.
+    /// Correct answers recorded today (local day), for the daily goal bar.
     pub async fn daily_progress(&self) -> Result<DailyProgress, sqlx::Error> {
         let (total, correct) = sqlx::query_as::<_, (i64, i64)>(
             "SELECT COUNT(*), COALESCE(SUM(correct), 0) FROM attempts
-             WHERE date(created_at) = date('now')",
+             WHERE date(created_at, 'localtime') = date('now', 'localtime')",
         )
         .fetch_one(&self.0)
         .await?;
@@ -258,6 +268,59 @@ impl Db {
             total: total as u64,
             correct: correct as u64,
         })
+    }
+
+    /// Consecutive correct answers ending at the most recent attempt.
+    pub async fn current_streak(&self) -> Result<u64, sqlx::Error> {
+        let rows = sqlx::query_as::<_, (i64,)>("SELECT correct FROM attempts ORDER BY id DESC")
+            .fetch_all(&self.0)
+            .await?;
+        let mut n = 0u64;
+        for (c,) in rows {
+            if c != 0 {
+                n += 1;
+            } else {
+                break;
+            }
+        }
+        Ok(n)
+    }
+
+    /// Attempts per day for the last 7 days (local), zero-filled, oldest first.
+    pub async fn daily_activity(&self) -> Result<Vec<DayActivity>, sqlx::Error> {
+        // All 7 day keys, oldest first, generated in SQL.
+        let days: Vec<(String,)> = sqlx::query_as(
+            "WITH RECURSIVE cnt(i) AS (
+                SELECT 0 UNION ALL SELECT i + 1 FROM cnt WHERE i < 6
+             )
+             SELECT date('now', 'localtime', '-' || i || ' days') FROM cnt ORDER BY i DESC",
+        )
+        .fetch_all(&self.0)
+        .await?;
+
+        let counts = sqlx::query_as::<_, (String, i64, i64)>(
+            "SELECT date(created_at, 'localtime'), COUNT(*), COALESCE(SUM(correct), 0)
+             FROM attempts
+             WHERE date(created_at, 'localtime') >= date('now', 'localtime', '-6 days')
+             GROUP BY 1",
+        )
+        .fetch_all(&self.0)
+        .await?;
+
+        days.into_iter()
+            .map(|(day,)| {
+                let (total, correct) = counts
+                    .iter()
+                    .find(|(d, _, _)| *d == day)
+                    .map(|(_, t, c)| (*t as u64, *c as u64))
+                    .unwrap_or((0, 0));
+                Ok(DayActivity {
+                    day,
+                    total,
+                    correct,
+                })
+            })
+            .collect()
     }
 
     pub async fn stats(&self) -> Result<Stats, sqlx::Error> {
@@ -293,12 +356,15 @@ impl Db {
             .await?;
 
         let daily = self.daily_progress().await?;
+        let streak = self.current_streak().await?;
+        let history = self.daily_activity().await?;
 
         let total = total as u64;
         let correct = correct as u64;
 
         Ok(Stats {
             accuracy_pct: pct(correct, total),
+            streak,
             by_difficulty: diff_rows
                 .into_iter()
                 .map(|(difficulty, total, correct)| DifficultyStats {
@@ -337,6 +403,7 @@ impl Db {
                 .collect(),
             total,
             daily,
+            history,
         })
     }
 }
@@ -374,5 +441,40 @@ mod tests {
         assert_eq!(daily.total, 2);
         assert_eq!(daily.correct, 1);
         assert_eq!(daily.goal, DAILY_GOAL);
+    }
+
+    #[tokio::test]
+    async fn current_streak_counts_trailing_correct() {
+        let db = Db::open("sqlite::memory:").await.unwrap();
+        // 3 correct, then a wrong, then 2 correct: streak ends at 2.
+        for i in 0..3 {
+            db.record(Difficulty::Easy, "algebra", &format!("q{i}"), 1, 1, true)
+                .await
+                .unwrap();
+        }
+        db.record(Difficulty::Easy, "algebra", "bad", 1, 2, false)
+            .await
+            .unwrap();
+        for i in 0..2 {
+            db.record(Difficulty::Easy, "algebra", &format!("g{i}"), 1, 1, true)
+                .await
+                .unwrap();
+        }
+        assert_eq!(db.current_streak().await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn daily_activity_zero_fills_seven_days() {
+        let db = Db::open("sqlite::memory:").await.unwrap();
+        db.record(Difficulty::Easy, "algebra", "5+5", 10, 10, true)
+            .await
+            .unwrap();
+        let history = db.daily_activity().await.unwrap();
+        assert_eq!(history.len(), 7);
+        let today = history.last().unwrap();
+        assert_eq!(today.total, 1);
+        assert_eq!(today.correct, 1);
+        // The other six days have no attempts.
+        assert!(history[..6].iter().all(|d| d.total == 0 && d.correct == 0));
     }
 }
