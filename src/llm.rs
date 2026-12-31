@@ -257,7 +257,11 @@ impl LlmClient {
     /// Stream a chat completion token-by-token. Returns a `tokio::sync::mpsc`
     /// receiver of [`Chunk`]s, or `None` immediately if the worker is gone.
     /// Chunks are buffered until the model is ready (same wait as `chat`).
-    pub fn chat_stream(&self, system: &str, user: &str) -> Option<tokio::sync::mpsc::Receiver<Chunk>> {
+    pub fn chat_stream(
+        &self,
+        system: &str,
+        user: &str,
+    ) -> Option<tokio::sync::mpsc::Receiver<Chunk>> {
         let tx = self.tx.clone()?;
         let ready = Arc::clone(&self.ready);
         let system = system.to_string();
@@ -769,7 +773,11 @@ const THINK_CLOSE: &[u8] = b"</think>";
 /// while holding back: everything inside an unterminated think block, a
 /// trailing partial `<think>` or `</think>` delimiter, and any incomplete
 /// trailing UTF-8 sequence. Returns `true` if any text was sent.
-fn flush_stream(out: &mut Vec<u8>, state: &mut StreamThinkState, chunk_tx: &mpsc::Sender<Chunk>) -> bool {
+fn flush_stream(
+    out: &mut Vec<u8>,
+    state: &mut StreamThinkState,
+    chunk_tx: &mpsc::Sender<Chunk>,
+) -> bool {
     if state.in_think {
         if let Some(pos) = find_sub(&out[..], THINK_CLOSE) {
             out.drain(..pos + THINK_CLOSE.len());
@@ -835,7 +843,10 @@ fn tail_of<'a>(hay: &'a [u8], needle: &[u8]) -> &'a [u8] {
 /// `needle` (i.e. bytes to hold back in case the needle continues).
 fn partial_prefix_len(haystack: &[u8], needle: &[u8]) -> usize {
     let max = haystack.len().min(needle.len() - 1);
-    (1..=max).rev().find(|&n| needle.starts_with(&haystack[..n])).unwrap_or(0)
+    (1..=max)
+        .rev()
+        .find(|&n| needle.starts_with(&haystack[..n]))
+        .unwrap_or(0)
 }
 /// Extract the first `{...}` JSON object from a model reply, tolerating
 /// code fences or extra prose around it.

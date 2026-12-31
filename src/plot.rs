@@ -6,15 +6,15 @@
 //! are free. If Python/matplotlib is unavailable the route returns 503 and
 //! the frontend falls back to its built-in canvas renderer.
 
-use std::path::PathBuf;
-use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
 use axum::{
     extract::{Json, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
 };
 use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::{solution::VisualPayload, AppState};
 
@@ -60,7 +60,10 @@ pub fn init() {
     }
 }
 
-pub(crate) async fn plot(State(_state): State<AppState>, Json(payload): Json<VisualPayload>) -> Response {
+pub(crate) async fn plot(
+    State(_state): State<AppState>,
+    Json(payload): Json<VisualPayload>,
+) -> Response {
     if MATPLOTLIB_MISSING.load(Ordering::Relaxed) {
         return (StatusCode::SERVICE_UNAVAILABLE, "matplotlib unavailable").into_response();
     }
@@ -72,11 +75,7 @@ pub(crate) async fn plot(State(_state): State<AppState>, Json(payload): Json<Vis
     // re-paying interpreter startup on resize-triggered redraws.
     let cached = std::fs::metadata(&png_path).ok().is_some_and(|m| {
         m.modified()
-            .map(|t| {
-                t.elapsed()
-                    .map(|e| e.as_secs() < 120)
-                    .unwrap_or(false)
-            })
+            .map(|t| t.elapsed().map(|e| e.as_secs() < 120).unwrap_or(false))
             .unwrap_or(false)
     });
 

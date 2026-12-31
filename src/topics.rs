@@ -73,10 +73,9 @@ pub fn generate_with_params(topic: Topic, difficulty: Difficulty) -> (Question, 
             Difficulty::Hard => roots_hard(&mut rng),
         },
         // Algebra and the calculus topics are handled elsewhere.
-        Topic::Algebra
-        | Topic::Derivatives
-        | Topic::Limits
-        | Topic::Integrals => unreachable!("handled by generator/calculus"),
+        Topic::Algebra | Topic::Derivatives | Topic::Limits | Topic::Integrals => {
+            unreachable!("handled by generator/calculus")
+        }
     }
 }
 
@@ -270,6 +269,9 @@ fn sequence_medium(rng: &mut impl Rng) -> (Question, Vec<i64>) {
     let d = nonzero(rng, -7, 7);
     let n = rng.gen_range(8..=20);
     let term = a + (n as i64 - 1) * d;
+    if term == 0 {
+        return sequence_medium(rng);
+    }
     (
         q(
             rng,
@@ -665,7 +667,11 @@ fn roots_hard(rng: &mut impl Rng) -> (Question, Vec<i64>) {
     let s = nonzero(rng, -9, 9);
     let b = -(r + s);
     let c = r * s;
-    let bs = if b >= 0 { format!("+ {b}") } else { format!("- {}", -b) };
+    let bs = if b >= 0 {
+        format!("+ {b}")
+    } else {
+        format!("- {}", -b)
+    };
     if variant == 0 {
         let sum = r + s;
         if sum == 0 {
@@ -726,7 +732,11 @@ mod tests {
         );
         assert!(!question.prompt.is_empty(), "empty prompt");
         assert!(!question.hint.is_empty(), "empty hint");
-        assert_ne!(question.answer, 0, "answer must be nonzero");
+        assert_ne!(
+            question.answer, 0,
+            "answer must be nonzero for {topic:?}/{difficulty:?} (prompt: {})",
+            question.prompt
+        );
         assert_eq!(
             *params.last().unwrap(),
             question.answer,
@@ -772,7 +782,10 @@ mod tests {
     fn dot_products_are_true_dot_products() {
         for _ in 0..20 {
             let (question, params) = generate_with_params(Topic::Vectors, Difficulty::Easy);
-            assert_eq!(question.answer, params[0] * params[2] + params[1] * params[3]);
+            assert_eq!(
+                question.answer,
+                params[0] * params[2] + params[1] * params[3]
+            );
         }
     }
 

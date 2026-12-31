@@ -359,11 +359,12 @@
         <div class="stat s-white"><div class="num" id="statTotal">0</div><div class="label">Attempted</div></div>
         <div class="stat s-cyan"><div class="num" id="statCorrect">0</div><div class="label">Correct</div></div>
         <div class="stat s-green"><div class="num" id="statAcc">0%</div><div class="label">Accuracy</div></div>
+        <div class="stat s-amber"><div class="num" id="statStreak">0</div><div class="label">🔥 Streak</div></div>
       </div>
       <div style="height:16px"></div>
       <table>
         <thead><tr><th>Question</th><th>Your answer</th><th>Result</th></tr></thead>
-        <tbody id="recent"><tr><td colspan="3" style="color:var(--muted)">No attempts yet</td></tr></tbody>
+        <tbody id="recent"><tr><td colspan="3" style="color:var(--muted)">Answer a question and your history will appear here ✏️</td></tr></tbody>
       </table>
     </div>
 
@@ -376,6 +377,9 @@
       </div>
       <div class="thinking" id="chatThinking" style="display:none">
         <span class="spinner"></span><span>Nanbeige4.3-3B is thinking… (offline)</span>
+      </div>
+      <div class="actions" style="display:none" id="chatCopyRow">
+        <button class="ghost" id="chatCopyBtn">📋 Copy answer</button>
       </div>
       <div class="chat-answer" id="chatAnswer"></div>
       <div class="hint" id="chatNote"></div>
@@ -1000,6 +1004,25 @@ document.querySelectorAll('.difficulty button').forEach(btn => {
   });
 });
 
+// Keyboard shortcuts: ArrowUp/Down cycles topics, 1/2/3 sets difficulty.
+document.addEventListener('keydown', (e) => {
+  const t = e.target.tagName;
+  if (t === 'INPUT' || t === 'TEXTAREA' || e.target.id === 'graph') return;
+  if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+    const btns = Array.from(document.querySelectorAll('#topicRow button'));
+    const idx = btns.findIndex(b => b.classList.contains('active'));
+    const next = e.key === 'ArrowDown'
+      ? (idx + 1) % btns.length
+      : (idx - 1 + btns.length) % btns.length;
+    btns[next].click();
+    e.preventDefault();
+  } else if (e.key === '1' || e.key === '2' || e.key === '3') {
+    const d = { '1': 'easy', '2': 'medium', '3': 'hard' }[e.key];
+    const btn = document.querySelector(`.difficulty button[data-d="${d}"]`);
+    if (btn) btn.click();
+  }
+});
+
 $('hintBtn').addEventListener('click', async () => {
   if (!current || busy) return;
   $('hintBtn').disabled = true;
@@ -1145,12 +1168,23 @@ async function submit(given) {
   } finally { busy = false; }
 }
 
+const RECENT_EMPTY = '<tr><td colspan="3" style="color:var(--muted)">Answer a question and your history will appear here ✏️</td></tr>';
+
 function renderStats(stats) {
   $('statTotal').textContent = stats.total;
   $('statCorrect').textContent = stats.correct;
   $('statAcc').textContent = stats.accuracy_pct + '%';
+  let streak = 0;
+  for (const row of stats.recent) {
+    if (row.correct) streak++; else break;
+  }
+  $('statStreak').textContent = streak;
   const tbody = $('recent');
   tbody.innerHTML = '';
+  if (stats.recent.length === 0) {
+    tbody.innerHTML = RECENT_EMPTY;
+    return;
+  }
   for (const row of stats.recent) {
     const tr = document.createElement('tr');
     tr.innerHTML = '<td></td><td>' + row.given +
@@ -1187,6 +1221,7 @@ async function sendChat() {
   $('chatSendBtn').disabled = true;
   $('chatThinking').style.display = 'flex';
   $('chatAnswer').style.display = 'none';
+  $('chatCopyRow').style.display = 'none';
   $('chatNote').textContent = '';
   try {
     const chatEl = $('chatAnswer');
@@ -1196,6 +1231,7 @@ async function sendChat() {
     if (stream.ok) {
       setMath($('chatAnswer'), stream.text);
       $('chatAnswer').style.display = 'block';
+      $('chatCopyRow').style.display = 'flex';
     } else {
       const res = await fetch('/api/llm/chat', {
         method: 'POST',
@@ -1205,6 +1241,7 @@ async function sendChat() {
       const data = await res.json();
       setMath($('chatAnswer'), data.answer || data.error || 'No answer received.');
       $('chatAnswer').style.display = 'block';
+      $('chatCopyRow').style.display = 'flex';
       if (data.source === 'fallback') {
         modelAvailable = false;
         $('chatNote').textContent = 'Offline model unavailable — check the model file (see setup steps above).';
@@ -1224,6 +1261,19 @@ async function sendChat() {
 $('chatSendBtn').addEventListener('click', sendChat);
 $('chatInput').addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChat(); }
+});
+
+$('chatCopyBtn').addEventListener('click', () => {
+  const text = $('chatAnswer').textContent;
+  if (!text) return;
+  const btn = $('chatCopyBtn');
+  navigator.clipboard.writeText(text).then(() => {
+    btn.textContent = '✅ Copied!';
+    setTimeout(() => { btn.textContent = '📋 Copy answer'; }, 1500);
+  }).catch(() => {
+    btn.textContent = '⚠️ Copy failed';
+    setTimeout(() => { btn.textContent = '📋 Copy answer'; }, 1500);
+  });
 });
 
 /* ---- suggestion bubbles: topic-aware prompts + quick prompts ---- */

@@ -9,10 +9,10 @@ use axum::{
     Json, Router,
 };
 use llm::Chunk;
-use std::pin::Pin;
-use std::task::{Context, Poll};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use tower_http::services::ServeDir;
 
 mod calculus;
@@ -306,12 +306,12 @@ impl futures_core::stream::Stream for ChunkSseStream {
             Poll::Ready(Some(Chunk::Text(t))) => Poll::Ready(Some(Ok(axum::body::Bytes::from(
                 format!("data: {}\n\n", serde_json::json!({"t": t})),
             )))),
-            Poll::Ready(Some(Chunk::Done(false))) => Poll::Ready(Some(Ok(axum::body::Bytes::from_static(
-                b"event: unavailable\ndata: {}\n\n",
-            )))),
-            Poll::Ready(Some(Chunk::Done(true))) => Poll::Ready(Some(Ok(axum::body::Bytes::from_static(
-                b"event: done\ndata: {}\n\n",
-            )))),
+            Poll::Ready(Some(Chunk::Done(false))) => Poll::Ready(Some(Ok(
+                axum::body::Bytes::from_static(b"event: unavailable\ndata: {}\n\n"),
+            ))),
+            Poll::Ready(Some(Chunk::Done(true))) => Poll::Ready(Some(Ok(
+                axum::body::Bytes::from_static(b"event: done\ndata: {}\n\n"),
+            ))),
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,
         }
@@ -444,8 +444,7 @@ async fn answer(State(state): State<AppState>, Json(req): Json<AnswerReq>) -> im
     }
     match state.db.stats().await {
         Ok(stats) => Json(AnswerResp {
-            correct: req.answer.fract() == 0.0
-            && req.answer as i64 == req.correct_answer,
+            correct: req.answer.fract() == 0.0 && req.answer as i64 == req.correct_answer,
             stats,
         })
         .into_response(),
@@ -471,7 +470,10 @@ async fn stats(State(state): State<AppState>) -> impl IntoResponse {
 /// POST /api/llm/redraw — redraw the unclear part of a solution as a graph.
 /// The local model returns a small plot spec (quadratic curves + points);
 /// we sanitize it into a VisualPayload the frontend can draw directly.
-async fn redraw(State(state): State<AppState>, Json(req): Json<RedrawReq>) -> axum::response::Response {
+async fn redraw(
+    State(state): State<AppState>,
+    Json(req): Json<RedrawReq>,
+) -> axum::response::Response {
     let question = req.question.trim();
     if question.is_empty() {
         return (
@@ -502,13 +504,11 @@ async fn redraw(State(state): State<AppState>, Json(req): Json<RedrawReq>) -> ax
         )
             .into_response();
     }
-    let (topic, difficulty) = match parse_topic_difficulty(
-        req.topic.as_deref(),
-        req.difficulty.as_deref(),
-    ) {
-        Ok(pair) => pair,
-        Err((status, body)) => return (status, body).into_response(),
-    };
+    let (topic, difficulty) =
+        match parse_topic_difficulty(req.topic.as_deref(), req.difficulty.as_deref()) {
+            Ok(pair) => pair,
+            Err((status, body)) => return (status, body).into_response(),
+        };
     if !state.llm.is_configured() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -516,7 +516,11 @@ async fn redraw(State(state): State<AppState>, Json(req): Json<RedrawReq>) -> ax
         )
             .into_response();
     }
-    let Some(spec) = state.llm.redraw(question, Some(topic), Some(difficulty), unclear).await else {
+    let Some(spec) = state
+        .llm
+        .redraw(question, Some(topic), Some(difficulty), unclear)
+        .await
+    else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({"error": "model could not produce a redraw"})),
@@ -563,13 +567,28 @@ async fn redraw(State(state): State<AppState>, Json(req): Json<RedrawReq>) -> ax
             .into_response();
     }
     let window = spec.window().filter(|(x0, x1, y0, y1)| {
-        x0.is_finite() && x1.is_finite() && y0.is_finite() && y1.is_finite()
-            && x0 < x1 && y0 < y1
-            && (x1 - x0) <= 1e6 && (y1 - y0) <= 1e6
+        x0.is_finite()
+            && x1.is_finite()
+            && y0.is_finite()
+            && y1.is_finite()
+            && x0 < x1
+            && y0 < y1
+            && (x1 - x0) <= 1e6
+            && (y1 - y0) <= 1e6
     });
     let window = window
-        .map(|(x0, x1, y0, y1)| Window { x_min: x0, x_max: x1, y_min: y0, y_max: y1 })
-        .unwrap_or(Window { x_min: -10.0, x_max: 10.0, y_min: -10.0, y_max: 10.0 });
+        .map(|(x0, x1, y0, y1)| Window {
+            x_min: x0,
+            x_max: x1,
+            y_min: y0,
+            y_max: y1,
+        })
+        .unwrap_or(Window {
+            x_min: -10.0,
+            x_max: 10.0,
+            y_min: -10.0,
+            y_max: 10.0,
+        });
     let note = spec.note().trim();
     let note = if note.chars().count() > 300 {
         format!("{}\u{2026}", note.chars().take(300).collect::<String>())
@@ -1036,10 +1055,7 @@ mod tests {
             .unwrap();
         // Headers must come back immediately with an SSE content type.
         assert_eq!(res.status(), StatusCode::OK);
-        assert_eq!(
-            res.headers()["content-type"],
-            "text/event-stream"
-        );
+        assert_eq!(res.headers()["content-type"], "text/event-stream");
         // The body stays open (model loading); close the response via drop.
         drop(res);
     }
@@ -1082,12 +1098,13 @@ mod tests {
             .oneshot(
                 Request::post("/api/llm/redraw")
                     .header("content-type", "application/json")
-                    .body(Body::from(r#"{"question":"solve x^2=4","unclear":"step 2"}"#))
+                    .body(Body::from(
+                        r#"{"question":"solve x^2=4","unclear":"step 2"}"#,
+                    ))
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
-
 }

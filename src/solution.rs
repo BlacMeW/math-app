@@ -525,7 +525,13 @@ fn integral_hard(p: &[i64]) -> VisualPayload {
 
 /// Params `[a, b, c, d, det]` — matrix [[a,b],[c,d]], det = a*d - b*c.
 fn det_visual(p: &[i64], heading: &str) -> VisualPayload {
-    let (a, b, c, d, det) = (p[0] as f64, p[1] as f64, p[2] as f64, p[3] as f64, p[4] as f64);
+    let (a, b, c, d, det) = (
+        p[0] as f64,
+        p[1] as f64,
+        p[2] as f64,
+        p[3] as f64,
+        p[4] as f64,
+    );
     let xs = [0.0f64, a, b, c, d];
     let ys = [0.0f64, det];
     let x_min = xs.iter().cloned().fold(f64::INFINITY, f64::min) - 1.0;
@@ -559,7 +565,10 @@ fn det_easy(p: &[i64]) -> VisualPayload {
 }
 
 fn det_medium(p: &[i64]) -> VisualPayload {
-    det_visual(p, "Negative entries flip the sign of each product — work carefully.")
+    det_visual(
+        p,
+        "Negative entries flip the sign of each product — work carefully.",
+    )
 }
 
 fn det_hard(p: &[i64]) -> VisualPayload {
@@ -612,7 +621,10 @@ fn dot_visual(p: &[i64], heading: &str) -> VisualPayload {
 }
 
 fn dot_easy_visual(p: &[i64]) -> VisualPayload {
-    dot_visual(p, "Component pairs of the two vectors are the marked points.")
+    dot_visual(
+        p,
+        "Component pairs of the two vectors are the marked points.",
+    )
 }
 
 fn dot_medium_visual(p: &[i64]) -> VisualPayload {
@@ -641,7 +653,13 @@ fn dot_hard_visual(p: &[i64]) -> VisualPayload {
         ),
     ]);
     v.curves = vec![
-        curve(&format!("y = {target:.0} (target dot product)"), target as f64, 0.0, 0.0, GREEN),
+        curve(
+            &format!("y = {target:.0} (target dot product)"),
+            target as f64,
+            0.0,
+            0.0,
+            GREEN,
+        ),
         curve("y = 0 (axis)", 0.0, 0.0, 0.0, BLUE),
     ];
     v.points = vec![
@@ -664,13 +682,11 @@ fn sequence_visual(p: &[i64], heading: &str) -> VisualPayload {
     let mut v = VisualPayload::window(x_min, n as f64 + 1.0, y_min, y_max);
     v.steps = steps(&[
         format!("{heading}"),
-        format!(
-            "Arithmetic formula: \\(a_n = a + (n-1)d = {a} + ({n}-1)\\cdot{d}\\)."
-        ),
+        format!("Arithmetic formula: \\(a_n = a + (n-1)d = {a} + ({n}-1)\\cdot{d}\\)."),
         format!("So \\(a_{{ {n} }} = {term}\\) — read it straight off the line."),
     ]);
     v.curves = vec![curve(
-        &format!("a(x) = {a} + (x-1)\\cdot{d}", ),
+        &format!("a(x) = {a} + (x-1)\\cdot{d}",),
         (a - d) as f64,
         d as f64,
         0.0,
@@ -703,16 +719,18 @@ fn sequence_medium_visual(p: &[i64]) -> VisualPayload {
 fn sequence_hard_visual(p: &[i64]) -> VisualPayload {
     let (a, d, target, n) = (p[0], p[1], p[2], p[3]);
     let xs: Vec<f64> = (1..=n).map(|i| i as f64).collect();
-    let ys: Vec<f64> = xs
-        .iter()
-        .map(|i| a as f64 + (i - 1.0) * d as f64)
-        .collect();
+    let ys: Vec<f64> = xs.iter().map(|i| a as f64 + (i - 1.0) * d as f64).collect();
     let y_min = ys.iter().cloned().fold(f64::INFINITY, f64::min) - 2.0;
     let y_max = ys.iter().cloned().fold(f64::NEG_INFINITY, f64::max) + 2.0;
     let mut v = VisualPayload::window(0.0, n as f64 + 1.0, y_min, y_max);
     v.steps = steps(&[
         format!("Set \\(a + (n-1)d = {target}\\) with \\(a = {a}\\), \\(d = {d}\\)."),
-        format!("\\((n-1)d = {}\\), so \\(n - 1 = \\frac{{{}}}{{{d}}} = {}\\).", target - a, target - a, target - a),
+        format!(
+            "\\((n-1)d = {}\\), so \\(n - 1 = \\frac{{{}}}{{{d}}} = {}\\).",
+            target - a,
+            target - a,
+            target - a
+        ),
         format!("Adding 1 gives \\(n = {n}\\)."),
     ]);
     v.curves = vec![curve(
@@ -722,7 +740,11 @@ fn sequence_hard_visual(p: &[i64]) -> VisualPayload {
         0.0,
         BLUE,
     )];
-    v.points = vec![point(n as f64, target as f64, &format!("a_{{{n}}} = {target}"))];
+    v.points = vec![point(
+        n as f64,
+        target as f64,
+        &format!("a_{{{n}}} = {target}"),
+    )];
     v
 }
 
@@ -741,7 +763,13 @@ fn vertex_visual(p: &[i64], form: &str) -> VisualPayload {
         format!("So the vertex (and the answer) is at \\(x = {h:.0}\\)."),
     ]);
     v.curves = vec![
-        curve(&format!("y = {a:.0}(x - {h:.0})^2 + {k:.0}"), k + a * h * h, -2.0 * a * h, a, BLUE),
+        curve(
+            &format!("y = {a:.0}(x - {h:.0})^2 + {k:.0}"),
+            k + a * h * h,
+            -2.0 * a * h,
+            a,
+            BLUE,
+        ),
         curve(&format!("y = {k:.0} (vertex level)"), k, 0.0, 0.0, ORANGE),
     ];
     v.points = vec![point(h, k, &format!("vertex: x = {h:.0}"))];
@@ -792,8 +820,13 @@ fn counting_easy_visual(p: &[i64]) -> VisualPayload {
     let mut v = VisualPayload::window(-1.0, n as f64 + 1.0, -2.0, n as f64 + 3.0);
     v.steps = steps(&[
         format!("Count integers \\(0 \\leq x \\leq {n}\\) that are multiples of \\({k}\\)."),
-        format!("They are \\(0, {k}, {}\\), … — one every \\({k}\\) steps.", k * (n / k)),
-        format!("That gives \\(\\lfloor n/k \\rfloor = \\lfloor {n}/{k} \\rfloor = {answer}\\) values."),
+        format!(
+            "They are \\(0, {k}, {}\\), … — one every \\({k}\\) steps.",
+            k * (n / k)
+        ),
+        format!(
+            "That gives \\(\\lfloor n/k \\rfloor = \\lfloor {n}/{k} \\rfloor = {answer}\\) values."
+        ),
     ]);
     v.curves = vec![fill(curve(
         &format!("y = {answer:.0} (count)"),
@@ -843,7 +876,10 @@ fn counting_hard_visual(p: &[i64]) -> VisualPayload {
     let mut v = VisualPayload::window(-1.0, n as f64 + 1.0, -2.0, y_max + 3.0);
     v.steps = steps(&[
         format!("Pairs \\((x, {n}-x)\\) with \\(0 \\leq x \\leq {n}\\) and \\(x\\) even."),
-        format!("Even \\(x\\): \\(0, 2, \\ldots, {}\\) — every second integer.", evens[evens.len() - 1]),
+        format!(
+            "Even \\(x\\): \\(0, 2, \\ldots, {}\\) — every second integer.",
+            evens[evens.len() - 1]
+        ),
         format!("Counting them: \\({answer}\\) pairs."),
     ]);
     v.curves = vec![curve("y = n - x (pair sum)", n as f64, -1.0, 0.0, BLUE)];
@@ -908,15 +944,30 @@ fn system_visual(p: &[i64], heading: &str, sx: i64, sy: i64) -> VisualPayload {
 }
 
 fn system_easy_visual(p: &[i64]) -> VisualPayload {
-    system_visual(p, "The two lines cross exactly at the solution.", p[7], p[6])
+    system_visual(
+        p,
+        "The two lines cross exactly at the solution.",
+        p[7],
+        p[6],
+    )
 }
 
 fn system_medium_visual(p: &[i64]) -> VisualPayload {
-    system_visual(p, "Solve by elimination, then verify in BOTH equations.", p[7], p[6])
+    system_visual(
+        p,
+        "Solve by elimination, then verify in BOTH equations.",
+        p[7],
+        p[6],
+    )
 }
 
 fn system_hard_visual(p: &[i64]) -> VisualPayload {
-    system_visual(p, "The crossing point gives (x, y) — this question asks for y.", p[7], p[6])
+    system_visual(
+        p,
+        "The crossing point gives (x, y) — this question asks for y.",
+        p[7],
+        p[6],
+    )
 }
 
 // ---------------- Trig (exact angle values) ----------------
@@ -936,7 +987,9 @@ fn trig_points_visual(
     let mut v = VisualPayload::window(x_min, x_max, value - 4.0, value + 4.0);
     let mut texts = vec![heading.to_string()];
     for (label, x) in angle_labels.iter().zip(xs.iter()) {
-        texts.push(format!("At \\(\\theta = {label}\\) the marked point sits at \\(x = {x:.0}\\)."));
+        texts.push(format!(
+            "At \\(\\theta = {label}\\) the marked point sits at \\(x = {x:.0}\\)."
+        ));
     }
     texts.push(format!("So the requested value is \\({value:.0}\\)."));
     v.steps = steps(&texts);
@@ -1020,7 +1073,13 @@ fn roots_visual(_p: &[i64], r: i64, s: i64, heading: &str, vieta: bool) -> Visua
 }
 
 fn roots_easy_visual(p: &[i64]) -> VisualPayload {
-    roots_visual(p, p[1], p[0], "Factor the quadratic to find its roots.", false)
+    roots_visual(
+        p,
+        p[1],
+        p[0],
+        "Factor the quadratic to find its roots.",
+        false,
+    )
 }
 
 fn roots_medium_visual(p: &[i64]) -> VisualPayload {
@@ -1066,8 +1125,16 @@ mod tests {
             (Topic::Optimization, Difficulty::Easy, vec![2, 7, 3]),
             (Topic::Optimization, Difficulty::Hard, vec![2, -8, 3, 4]),
             (Topic::Probability, Difficulty::Hard, vec![8, 5]),
-            (Topic::Systems, Difficulty::Easy, vec![1, 1, 3, 2, -1, 0, 0, 3]),
-            (Topic::Systems, Difficulty::Hard, vec![1, 2, 5, 3, 1, 7, 2, 1]),
+            (
+                Topic::Systems,
+                Difficulty::Easy,
+                vec![1, 1, 3, 2, -1, 0, 0, 3],
+            ),
+            (
+                Topic::Systems,
+                Difficulty::Hard,
+                vec![1, 2, 5, 3, 1, 7, 2, 1],
+            ),
             (Topic::Trig, Difficulty::Medium, vec![6, 0, 3]),
             (Topic::Polynomials, Difficulty::Hard, vec![0, 2, 3, 5]),
         ] {
