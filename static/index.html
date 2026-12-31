@@ -1004,14 +1004,15 @@ document.querySelectorAll('.difficulty button').forEach(btn => {
   });
 });
 
-// Keyboard shortcuts: ArrowUp/Down cycles topics, 1/2/3 sets difficulty.
+// Keyboard shortcuts: [ / ] cycles topics, 1/2/3 sets difficulty.
 document.addEventListener('keydown', (e) => {
   const t = e.target.tagName;
   if (t === 'INPUT' || t === 'TEXTAREA' || e.target.id === 'graph') return;
-  if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.key === '[' || e.key === ']') {
     const btns = Array.from(document.querySelectorAll('#topicRow button'));
     const idx = btns.findIndex(b => b.classList.contains('active'));
-    const next = e.key === 'ArrowDown'
+    const next = e.key === ']'
       ? (idx + 1) % btns.length
       : (idx - 1 + btns.length) % btns.length;
     btns[next].click();
@@ -1212,6 +1213,7 @@ $('modelBannerDismiss').addEventListener('click', () => {
 
 let chatBusy = false;
 let modelAvailable = false;
+let chatAnswerText = '';
 
 async function sendChat() {
   if (chatBusy) return;
@@ -1229,6 +1231,7 @@ async function sendChat() {
     chatSink.__el = chatEl;
     const stream = await streamLLM('/api/llm/chat/stream', { prompt }, chatSink);
     if (stream.ok) {
+      chatAnswerText = stream.text;
       setMath($('chatAnswer'), stream.text);
       $('chatAnswer').style.display = 'block';
       $('chatCopyRow').style.display = 'flex';
@@ -1239,6 +1242,7 @@ async function sendChat() {
         body: JSON.stringify({ prompt })
       });
       const data = await res.json();
+      chatAnswerText = data.answer || data.error || 'No answer received.';
       setMath($('chatAnswer'), data.answer || data.error || 'No answer received.');
       $('chatAnswer').style.display = 'block';
       $('chatCopyRow').style.display = 'flex';
@@ -1264,7 +1268,7 @@ $('chatInput').addEventListener('keydown', (e) => {
 });
 
 $('chatCopyBtn').addEventListener('click', () => {
-  const text = $('chatAnswer').textContent;
+  const text = chatAnswerText;
   if (!text) return;
   const btn = $('chatCopyBtn');
   navigator.clipboard.writeText(text).then(() => {
