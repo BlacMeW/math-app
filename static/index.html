@@ -156,6 +156,8 @@
   th, td { padding: .45rem .55rem; text-align: left; border-bottom: 1px solid var(--border-soft); }
   th { color: var(--muted); font-weight: 500; }
   .ok-text { color: var(--ok); } .bad-text { color: var(--bad); }
+  #byTopic button { font: inherit; font-size: 12px; color: var(--accent); background: transparent; border: 1px solid var(--accent); border-radius: 6px; padding: 2px 8px; cursor: pointer; }
+  #byTopic button:hover { background: rgba(56,189,248,.12); }
 
   /* loading / thinking */
   .spinner {
@@ -315,11 +317,12 @@
     </div>
 
     <div class="card">
-      <div class="section-header">Practice &amp; Problem Solving</div>
+      <div class="section-header" id="practiceHeader">Practice &amp; Problem Solving</div>
       <div class="difficulty">
         <button data-d="easy" class="active">Easy</button>
         <button data-d="medium">Medium</button>
         <button data-d="hard">Hard</button>
+        <button class="ghost" id="reviewBtn" disabled>Review mistakes</button>
       </div>
       <div class="equation" id="equation">Press Check answer to start</div>
       <div class="thinking" id="thinking" style="display:none">
@@ -368,8 +371,8 @@
       </table>
       <div style="height:16px"></div>
       <table>
-        <thead><tr><th>Topic</th><th>Attempts</th><th>Correct</th><th>% correct</th></tr></thead>
-        <tbody id="byTopic"><tr><td colspan="4" style="color:var(--muted)">No topic data yet</td></tr></tbody>
+        <thead><tr><th>Topic</th><th>Attempts</th><th>Correct</th><th>% correct</th><th></th></tr></thead>
+        <tbody id="byTopic"><tr><td colspan="5" style="color:var(--muted)">No topic data yet</td></tr></tbody>
       </table>
     </div>
 
@@ -488,6 +491,8 @@ let busy = false;
 let currentVisual = null;
 let redrawBusy = false;
 let originalVisual = null;
+let reviewMode = false;   // true while a spaced-repetition card is on screen
+let reviewCard = null;    // {id, topic, difficulty, prompt} of the current review card
 
 // ---- Interactive canvas plotting ----
 // Vanilla-JS canvas plot with hover crosshair + coordinate readout, wheel zoom,
@@ -993,6 +998,7 @@ document.querySelectorAll('#topicRow button').forEach(btn => {
   btn.addEventListener('click', () => {
     document.querySelectorAll('#topicRow button').forEach(b => b.classList.remove('active'));
     btn.classList.add('active');
+    if (reviewMode) { reviewMode = false; reviewCard = null; applyReviewChrome(false); }
     topic = btn.dataset.t;
     applyTopicHeading(topic);
     nextQuestion();
@@ -1000,9 +1006,10 @@ document.querySelectorAll('#topicRow button').forEach(btn => {
 });
 
 
-document.querySelectorAll('.difficulty button').forEach(btn => {
+document.querySelectorAll('.difficulty button[data-d]').forEach(btn => {
   btn.addEventListener('click', () => {
-    document.querySelectorAll('.difficulty button').forEach(b => b.classList.remove('active'));
+    if (reviewMode) { reviewMode = false; reviewCard = null; applyReviewChrome(false); }
+    document.querySelectorAll('.difficulty button[data-d]').forEach(b => b.classList.remove('active'));
     btn.classList.add('active');
     difficulty = btn.dataset.d;
     nextQuestion();
@@ -1030,14 +1037,15 @@ document.addEventListener('keydown', (e) => {
 });
 
 $('hintBtn').addEventListener('click', async () => {
-  if (!current || busy) return;
+  if ((!current && !reviewCard) || busy) return;
   $('hintBtn').disabled = true;
   $('hint').innerHTML = '<span class="spinner"></span> Thinking…';
+  const src = reviewCard || current;
   const payload = {
-    prompt: current.prompt,
-    hint: current.hint,
-    topic: current.topic,
-    difficulty: current.difficulty
+    prompt: src.prompt,
+    hint: src.hint,
+    topic: src.topic,
+    difficulty: src.difficulty
   };
   try {
     const stream = await streamLLM('/api/hint/stream', payload, streamInto($('hint')));
@@ -1053,7 +1061,7 @@ $('hintBtn').addEventListener('click', async () => {
       setMath($('hint'), data.hint);
     }
   } catch {
-    setMath($('hint'), current.hint || '');
+    setMath($('hint'), (reviewCard || current).hint || '');
   } finally { $('hintBtn').disabled = false; }
 });
 
@@ -1106,14 +1114,115 @@ $('submitBtn').addEventListener('click', () => {
     inp.focus();
     return;
   }
+  if (reviewMode && reviewCard) { submitReview(num); return; }
   submit(num);
 });
 
 $('answer').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('submitBtn').click(); });
 
-async function nextQuestion() {
+// ---- Review mistakes (spaced repetition) ----
+
+async function refreshReview() {
+  try {
+    const res = await fetch('/api/review/next');
+    const data = await res.json();
+    const n = data.due || 0;
+    $('reviewBtn').textContent = n > 0 ? `Review mistakes (${n})` : 'Review mistakes';
+    $('reviewBtn').disabled = n === 0;
+    return data;
+  } catch {
+    $('reviewBtn').disabled = true;
+    return null;
+  }
+}
+
+function applyReviewChrome(on) {
+  $('reviewBtn').classList.toggle('active', on);
+  $('practiceHeader').textContent = on ? 'Review Mistakes' : 'Practice & Problem Solving';
+  $('explainBtn').style.display = on ? 'none' : '';
+  $('equation').style.display = '';
+  const graph = $('graph');
+  if (graph) graph.style.display = on ? 'none' : '';
+}
+
+async function enterReview() {
+  if (busy) return;
+  const data = await refreshReview();
+  if (!data || !data.card) return;
+  reviewMode = true;
+  reviewCard = data.card;
+  $('feedback').textContent = ''; $('feedback').className = 'feedback';
+  applyReviewChrome(true);
+  document.querySelectorAll('#topicRow button').forEach(b => b.classList.remove('active'));
+  showReviewCard(reviewCard);
+}
+
+function showReviewCard(card) {
+  $('hint').textContent = ''; $('answer').value = '';
+  $('explanation').textContent = ''; $('explanation').style.display = 'none';
+  hideVisual();
+  $('equation').classList.remove('dim');
+  setMath($('equation'), card.prompt);
+  const meta = document.createElement('div');
+  meta.style.cssText = 'font-size:0.85rem;color:var(--muted);margin-bottom:0.4rem;';
+  meta.textContent = card.topic + ' · ' + card.difficulty;
+  $('equation').prepend(meta);
+  $('submitBtn').disabled = false;
+  $('submitBtn').textContent = 'Check answer';
+  $('answer').focus();
+}
+
+async function submitReview(num) {
   busy = true;
   $('feedback').textContent = ''; $('feedback').className = 'feedback';
+  $('submitBtn').disabled = true;
+  try {
+    const res = await fetch('/api/review/answer', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: reviewCard.id, answer: num })
+    });
+    if (res.status === 404) { reviewCard = null; await exitReview(); return; }
+    const data = await res.json();
+    renderStats(data.stats);
+    if (data.correct) {
+      $('feedback').textContent = 'Correct! Nicely done.';
+      $('feedback').className = 'feedback ok';
+    } else {
+      $('feedback').textContent = 'Not quite — this one comes back. Keep at it.';
+      $('feedback').className = 'feedback bad';
+    }
+    if (data.done) {
+      reviewCard = null;
+      await exitReview();
+      return;
+    }
+    const next = await refreshReview();
+    if (!next || !next.card) { reviewCard = null; await exitReview(); return; }
+    reviewCard = next.card;
+    showReviewCard(reviewCard);
+  } catch {
+    $('feedback').textContent = 'Could not reach the server';
+    $('feedback').className = 'feedback bad';
+  } finally {
+    busy = false;
+    $('submitBtn').disabled = false;
+  }
+}
+
+async function exitReview() {
+  reviewMode = false;
+  reviewCard = null;
+  applyReviewChrome(false);
+  $('submitBtn').textContent = 'Check answer';
+  await refreshReview();
+  await nextQuestion();
+}
+
+$('reviewBtn').addEventListener('click', () => { if (!reviewMode) enterReview(); });
+
+async function nextQuestion() {
+  busy = true;
   $('hint').textContent = ''; $('answer').value = '';
   $('explanation').textContent = ''; $('explanation').style.display = 'none';
   hideVisual();
@@ -1146,6 +1255,7 @@ async function nextQuestion() {
 
 async function submit(given) {
   busy = true;
+  $('feedback').textContent = ''; $('feedback').className = 'feedback';
   try {
     const res = await fetch('/api/answer', {
       method: 'POST',
@@ -1165,6 +1275,7 @@ async function submit(given) {
     } else {
       $('feedback').textContent = 'Not quite — the answer was ' + current.answer;
       $('feedback').className = 'feedback bad';
+      refreshReview();
     }
     renderStats(data.stats);
     await nextQuestion();
@@ -1188,13 +1299,21 @@ function renderStats(stats) {
   const topicBody = $('byTopic');
   topicBody.innerHTML = '';
   if (!stats.by_topic || stats.by_topic.length === 0) {
-    topicBody.innerHTML = '<tr><td colspan="4" style="color:var(--muted)">No topic data yet</td></tr>';
+    topicBody.innerHTML = '<tr><td colspan="5" style="color:var(--muted)">No topic data yet</td></tr>';
   } else {
     for (const t of stats.by_topic) {
       const tr = document.createElement('tr');
       tr.innerHTML = '<td></td><td>' + t.total + '</td><td>' + t.correct +
-        '</td><td>' + t.accuracy_pct + '%</td>';
+        '</td><td>' + t.accuracy_pct + '%</td><td></td>';
       tr.children[0].textContent = (TOPIC_INFO[t.topic] && TOPIC_INFO[t.topic].title) || t.topic;
+      const btn = document.createElement('button');
+      btn.textContent = 'Practice';
+      btn.dataset.t = t.topic;
+      btn.addEventListener('click', () => {
+        const rowBtn = document.querySelector('#topicRow button[data-t="' + t.topic + '"]');
+        if (rowBtn) rowBtn.click(); else topic = t.topic;
+      });
+      tr.children[4].appendChild(btn);
       topicBody.appendChild(tr);
     }
   }
@@ -1385,6 +1504,7 @@ if (urlDiff && document.querySelector(`.difficulty button[data-d="${urlDiff}"]`)
 
 nextQuestion();
 checkModelStatus();
+refreshReview();
 fetch('/api/stats').then(r => r.json()).then(renderStats).catch(() => {});
 </script>
 </body>

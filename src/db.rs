@@ -47,6 +47,22 @@ pub struct AttemptRow {
     pub created_at: String,
 }
 
+/// A card in the spaced-repetition review queue.
+/// `box_level` maps to the `box` column (1-4); the Rust keyword `box`
+/// cannot be used as a field name, so the SQL aliases it.
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct ReviewCard {
+    pub id: i64,
+    pub topic: String,
+    pub difficulty: String,
+    pub prompt: String,
+    pub answer: i64,
+    pub box_level: i64,
+}
+
+const REVIEW_SELECT: &str =
+    "SELECT id, topic, difficulty, prompt, answer, box AS box_level FROM review_cards";
+
 impl Db {
     /// Open (or create) the database file and run migrations.
     pub async fn open(url: &str) -> Result<Self, sqlx::Error> {
@@ -79,6 +95,23 @@ impl Db {
                 return Err(e);
             }
         }
+        // New table for the spaced-repetition review queue.
+        // CREATE TABLE IF NOT EXISTS keeps existing math-app.db files working.
+        // UNIQUE(prompt, answer) stores the same prompt+answer only once.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS review_cards (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                topic TEXT NOT NULL,
+                difficulty TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                answer INTEGER NOT NULL,
+                box INTEGER NOT NULL,
+                due TEXT NOT NULL,
+                UNIQUE (prompt, answer)
+            )",
+        )
+        .execute(&pool)
+        .await?;
         Ok(Self(pool))
     }
 
@@ -89,6 +122,7 @@ impl Db {
         prompt: &str,
         answer: i64,
         given: i64,
+        correct: bool,
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
             "INSERT INTO attempts (difficulty, topic, prompt, answer, given, correct)
@@ -99,10 +133,105 @@ impl Db {
         .bind(prompt)
         .bind(answer)
         .bind(given)
-        .bind(i64::from(answer == given))
+        .bind(i64::from(correct))
         .execute(&self.0)
         .await?;
         Ok(())
+    }
+
+    /// Record a wrong answer: add the card, or reset an existing one to
+    /// box 1, due now. The same prompt+answer is only stored once.
+    pub async fn add_mistake(
+        &self,
+        topic: &str,
+        difficulty: &str,
+        prompt: &str,
+        answer: i64,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO review_cards (topic, difficulty, prompt, answer, box, due)
+             VALUES (?, ?, ?, ?, 1, datetime('now'))
+             ON CONFLICT(prompt, answer) DO UPDATE SET box = 1, due = datetime('now')",
+        )
+        .bind(topic)
+        .bind(difficulty)
+        .bind(prompt)
+        .bind(answer)
+        .execute(&self.0)
+        .await?;
+        Ok(())
+    }
+
+    /// The oldest card that is due now, if any.
+    pub async fn review_next(&self) -> Result<Option<ReviewCard>, sqlx::Error> {
+        let card = sqlx::query_as::<_, ReviewCard>(&format!(
+            "{REVIEW_SELECT} WHERE due <= datetime('now')
+             ORDER BY due ASC, id ASC LIMIT 1"
+        ))
+        .fetch_optional(&self.0)
+        .await?;
+        Ok(card)
+    }
+
+    /// How many cards are due now.
+    pub async fn review_due_count(&self) -> Result<i64, sqlx::Error> {
+        let count: (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM review_cards WHERE due <= datetime('now')")
+                .fetch_one(&self.0)
+                .await?;
+        Ok(count.0)
+    }
+
+    /// Fetch a review card by id; `None` if the id is unknown.
+    pub async fn card_by_id(&self, id: i64) -> Result<Option<ReviewCard>, sqlx::Error> {
+        let card = sqlx::query_as::<_, ReviewCard>(&format!("{REVIEW_SELECT} WHERE id = ?"))
+            .bind(id)
+            .fetch_optional(&self.0)
+            .await?;
+        Ok(card)
+    }
+
+    /// Grade a review answer. Returns `None` if the card id is unknown.
+    /// Correct: up one box, due in 1/3/7 days for boxes 2/3/4; a correct
+    /// answer in box 4 removes the card. Wrong: back to box 1, due now.
+    pub async fn review_grade(
+        &self,
+        id: i64,
+        correct: bool,
+    ) -> Result<Option<ReviewCard>, sqlx::Error> {
+        let card = sqlx::query_as::<_, ReviewCard>(&format!("{REVIEW_SELECT} WHERE id = ?"))
+            .bind(id)
+            .fetch_optional(&self.0)
+            .await?;
+        let Some(card) = card else {
+            return Ok(None);
+        };
+        if correct {
+            let next_box = card.box_level + 1;
+            if next_box > 4 {
+                sqlx::query("DELETE FROM review_cards WHERE id = ?")
+                    .bind(id)
+                    .execute(&self.0)
+                    .await?;
+            } else {
+                // Boxes 2, 3, 4 become due after 1, 3, 7 days.
+                let days = [1, 3, 7][next_box as usize - 2];
+                sqlx::query(
+                    "UPDATE review_cards SET box = ?, due = datetime('now', ?) WHERE id = ?",
+                )
+                .bind(next_box)
+                .bind(format!("+{days} days"))
+                .bind(id)
+                .execute(&self.0)
+                .await?;
+            }
+        } else {
+            sqlx::query("UPDATE review_cards SET box = 1, due = datetime('now') WHERE id = ?")
+                .bind(id)
+                .execute(&self.0)
+                .await?;
+        }
+        Ok(Some(card))
     }
 
     pub async fn stats(&self) -> Result<Stats, sqlx::Error> {

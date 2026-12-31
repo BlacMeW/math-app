@@ -68,6 +68,12 @@ struct AnswerResp {
     stats: db::Stats,
 }
 
+#[derive(Deserialize)]
+struct ReviewAnswerReq {
+    id: i64,
+    answer: f64,
+}
+
 #[derive(Serialize)]
 struct LlmQuestionResp {
     question: Question,
@@ -425,6 +431,7 @@ async fn answer(State(state): State<AppState>, Json(req): Json<AnswerReq>) -> im
         )
             .into_response();
     }
+    let correct = req.answer.fract() == 0.0 && req.answer as i64 == req.correct_answer;
     if let Err(e) = state
         .db
         .record(
@@ -433,6 +440,7 @@ async fn answer(State(state): State<AppState>, Json(req): Json<AnswerReq>) -> im
             &req.prompt,
             req.correct_answer,
             req.answer as i64,
+            correct,
         )
         .await
     {
@@ -442,12 +450,16 @@ async fn answer(State(state): State<AppState>, Json(req): Json<AnswerReq>) -> im
         )
             .into_response();
     }
+    if !correct {
+        // Wrong answers go into the spaced-repetition review queue.
+        // Best-effort: a failure here must not break normal answering.
+        let _ = state
+            .db
+            .add_mistake(topic, &req.difficulty, &req.prompt, req.correct_answer)
+            .await;
+    }
     match state.db.stats().await {
-        Ok(stats) => Json(AnswerResp {
-            correct: req.answer.fract() == 0.0 && req.answer as i64 == req.correct_answer,
-            stats,
-        })
-        .into_response(),
+        Ok(stats) => Json(AnswerResp { correct, stats }).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": e.to_string()})),
@@ -459,6 +471,98 @@ async fn answer(State(state): State<AppState>, Json(req): Json<AnswerReq>) -> im
 async fn stats(State(state): State<AppState>) -> impl IntoResponse {
     match state.db.stats().await {
         Ok(stats) => Json(stats).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+/// GET /api/review/next — the oldest due review card (without its answer)
+/// and how many cards are due.
+async fn review_next(State(state): State<AppState>) -> impl IntoResponse {
+    match async {
+        let card = state.db.review_next().await?;
+        let due = state.db.review_due_count().await?;
+        let card_json = card.map(|c| {
+            serde_json::json!({
+                "id": c.id,
+                "topic": c.topic,
+                "difficulty": c.difficulty,
+                "prompt": c.prompt,
+            })
+        });
+        Ok::<_, sqlx::Error>(Json(serde_json::json!({"card": card_json, "due": due})))
+    }
+    .await
+    {
+        Ok(resp) => resp.into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+/// POST /api/review/answer — grade a review answer against the answer
+/// stored in the database. Unknown card ids get a 404.
+async fn review_answer(
+    State(state): State<AppState>,
+    Json(req): Json<ReviewAnswerReq>,
+) -> impl IntoResponse {
+    let card = match state.db.card_by_id(req.id).await {
+        Ok(Some(card)) => card,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "unknown card"})),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": e.to_string()})),
+            )
+                .into_response()
+        }
+    };
+    let correct = req.answer.fract() == 0.0 && req.answer as i64 == card.answer;
+    if let Err(e) = state.db.review_grade(req.id, correct).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response();
+    }
+    let difficulty = Difficulty::parse(&card.difficulty).unwrap_or(Difficulty::Easy);
+    // Count the review answer in the stats exactly once.
+    if let Err(e) = state
+        .db
+        .record(
+            difficulty,
+            &card.topic,
+            &card.prompt,
+            card.answer,
+            req.answer as i64,
+            correct,
+        )
+        .await
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response();
+    }
+    match state.db.stats().await {
+        Ok(stats) => {
+            let done = state.db.review_due_count().await.unwrap_or(0) == 0;
+            Json(serde_json::json!({"correct": correct, "stats": stats, "done": done}))
+                .into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": e.to_string()})),
@@ -636,6 +740,8 @@ fn router(state: AppState) -> Router {
         .route("/api/explain/stream", post(explain_stream))
         .route("/api/answer", post(answer))
         .route("/api/stats", get(stats))
+        .route("/api/review/next", get(review_next))
+        .route("/api/review/answer", post(review_answer))
         .route("/api/plot", post(plot::plot))
         .fallback_service(ServeDir::new("static"))
         .with_state(state)
@@ -677,6 +783,8 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
+    use serde_json::json;
+    use sqlx::SqlitePool;
     use tower::ServiceExt;
 
     async fn test_app() -> AppState {
@@ -759,6 +867,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!(body["correct"], false);
+        assert_eq!(body["stats"]["total"], 1);
+        assert_eq!(body["stats"]["correct"], 0);
+        assert_eq!(body["stats"]["accuracy_pct"], 0.0);
+    }
+
+    #[tokio::test]
+    async fn fractional_answer_is_stored_wrong() {
+        // 4.5 for 4 must be recorded as incorrect in the stats, not
+        // truncated to 4 by an i64 cast.
+        let app = router(test_app().await);
+        let body: serde_json::Value = {
+            let res = app
+                .oneshot(
+                    Request::post("/api/answer")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            r#"{"prompt":"2x = 8","difficulty":"easy","answer":4.5,"correct_answer":4}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            serde_json::from_slice(
+                &axum::body::to_bytes(res.into_body(), 100_000)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(body["correct"], false);
+        assert_eq!(body["stats"]["total"], 1);
+        assert_eq!(body["stats"]["correct"], 0);
+        assert_eq!(body["stats"]["accuracy_pct"], 0.0);
     }
 
     #[tokio::test]
@@ -1192,5 +1334,340 @@ mod tests {
         .unwrap();
         assert_eq!(body["total"], 0);
         assert!(body["by_topic"].as_array().unwrap().is_empty());
+    }
+    // ---------- review (spaced repetition) ----------
+
+    async fn post_json(
+        app: axum::Router,
+        path: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let res = app
+            .oneshot(
+                Request::post(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    async fn get_json(app: axum::Router, path: &str) -> serde_json::Value {
+        let res = app
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(res.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    async fn card_rows(state: &AppState) -> Vec<(i64, i64, String)> {
+        sqlx::query_as::<_, (i64, i64, String)>("SELECT id, box, due FROM review_cards")
+            .fetch_all(&state.db.0)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn wrong_practice_answer_creates_due_card_without_answer_field() {
+        let state = test_app().await;
+        let app = router(state.clone());
+        let (_, body) = post_json(
+            app,
+            "/api/answer",
+            json!({
+                "difficulty": "easy", "topic": "algebra",
+                "prompt": "2+2?", "correct_answer": 4, "answer": 5
+            }),
+        )
+        .await;
+        assert_eq!(body["correct"], false);
+
+        let next = get_json(router(state.clone()), "/api/review/next").await;
+        assert_eq!(next["due"], 1);
+        assert!(next["card"].get("answer").is_none());
+        assert_eq!(next["card"]["prompt"], "2+2?");
+        assert_eq!(next["card"]["topic"], "algebra");
+        assert_eq!(next["card"]["difficulty"], "easy");
+    }
+
+    #[tokio::test]
+    async fn repeated_mistake_keeps_single_card_at_box_one() {
+        let state = test_app().await;
+        let app = router(state.clone());
+        for _ in 0..2 {
+            post_json(
+                app.clone(),
+                "/api/answer",
+                json!({
+                    "difficulty": "easy", "topic": "algebra",
+                    "prompt": "2+2?", "correct_answer": 4, "answer": 5
+                }),
+            )
+            .await;
+        }
+        assert_eq!(state.db.review_due_count().await.unwrap(), 1);
+        let rows = card_rows(&state).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, 1); // box
+    }
+
+    #[tokio::test]
+    async fn correct_review_moves_up_and_wrong_review_resets_to_box_one() {
+        let state = test_app().await;
+        let app = router(state.clone());
+        post_json(
+            app.clone(),
+            "/api/answer",
+            json!({
+                "difficulty": "easy", "topic": "algebra",
+                "prompt": "2+2?", "correct_answer": 4, "answer": 5
+            }),
+        )
+        .await;
+        let next = get_json(router(state.clone()), "/api/review/next").await;
+        let id = next["card"]["id"].as_i64().unwrap();
+
+        // correct -> box 2, not due again yet
+        let (_, body) = post_json(
+            router(state.clone()),
+            "/api/review/answer",
+            json!({"id": id, "answer": 4}),
+        )
+        .await;
+        assert_eq!(body["correct"], true);
+        assert_eq!(body["done"], true);
+        let rows = card_rows(&state).await;
+        assert_eq!(rows[0].1, 2);
+
+        // wrong answer (3 != stored 4) -> back to box 1, due now
+        let next = get_json(router(state.clone()), "/api/review/next").await;
+        assert_eq!(next["due"], 0, "box 2 is due in a day, not now");
+        sqlx::query("UPDATE review_cards SET due = datetime('now') WHERE id = ?1")
+            .bind(id)
+            .execute(&state.db.0)
+            .await
+            .unwrap();
+        let (_, body) = post_json(
+            router(state.clone()),
+            "/api/review/answer",
+            json!({"id": id, "answer": 3}),
+        )
+        .await;
+        assert_eq!(body["correct"], false);
+        let rows = card_rows(&state).await;
+        assert_eq!(rows[0].1, 1);
+        let next = get_json(router(state.clone()), "/api/review/next").await;
+        assert_eq!(next["due"], 1);
+    }
+
+    #[tokio::test]
+    async fn fractional_review_answer_is_stored_wrong() {
+        // 4.5 for a stored answer of 4 must not be counted correct in
+        // the stats via an i64 truncation.
+        let state = test_app().await;
+        let app = router(state.clone());
+        // A wrong practice answer creates a review card with answer 4.
+        post_json(
+            app.clone(),
+            "/api/answer",
+            json!({
+                "difficulty": "easy", "topic": "algebra",
+                "prompt": "2+2?", "correct_answer": 4, "answer": 5
+            }),
+        )
+        .await;
+        let next = get_json(router(state.clone()), "/api/review/next").await;
+        let id = next["card"]["id"].as_i64().unwrap();
+
+        let (_, body) = post_json(
+            router(state.clone()),
+            "/api/review/answer",
+            json!({"id": id, "answer": 4.5}),
+        )
+        .await;
+        assert_eq!(body["correct"], false);
+        assert_eq!(body["stats"]["total"], 2);
+        assert_eq!(body["stats"]["correct"], 0);
+        assert_eq!(body["stats"]["accuracy_pct"], 0.0);
+    }
+
+    #[tokio::test]
+    async fn correct_review_follows_box_intervals_then_removes_card() {
+        let state = test_app().await;
+        let app = router(state.clone());
+        post_json(
+            app.clone(),
+            "/api/answer",
+            json!({
+                "difficulty": "easy", "topic": "algebra",
+                "prompt": "2+2?", "correct_answer": 4, "answer": 5
+            }),
+        )
+        .await;
+        let id = get_json(router(state.clone()), "/api/review/next").await["card"]["id"]
+            .as_i64()
+            .unwrap();
+
+        // box 1 -> 2: due in ~1 day
+        post_json(
+            router(state.clone()),
+            "/api/review/answer",
+            json!({"id": id, "answer": 4}),
+        )
+        .await;
+        let row = card_rows(&state).await.remove(0);
+        assert_eq!(row.1, 2);
+        let now: String = sqlx::query_scalar("SELECT datetime('now')")
+            .fetch_one(&state.db.0)
+            .await
+            .unwrap();
+        assert!(row.2 > now, "box 2 due in the future");
+
+        // box 2 -> 3
+        sqlx::query("UPDATE review_cards SET due = datetime('now')")
+            .execute(&state.db.0)
+            .await
+            .unwrap();
+        post_json(
+            router(state.clone()),
+            "/api/review/answer",
+            json!({"id": id, "answer": 4}),
+        )
+        .await;
+        let row = card_rows(&state).await.remove(0);
+        assert_eq!(row.1, 3);
+
+        // box 3 -> 4
+        sqlx::query("UPDATE review_cards SET due = datetime('now')")
+            .execute(&state.db.0)
+            .await
+            .unwrap();
+        post_json(
+            router(state.clone()),
+            "/api/review/answer",
+            json!({"id": id, "answer": 4}),
+        )
+        .await;
+        let row = card_rows(&state).await.remove(0);
+        assert_eq!(row.1, 4);
+
+        // box 4 correct -> card removed
+        sqlx::query("UPDATE review_cards SET due = datetime('now')")
+            .execute(&state.db.0)
+            .await
+            .unwrap();
+        let (_, body) = post_json(
+            router(state.clone()),
+            "/api/review/answer",
+            json!({"id": id, "answer": 4}),
+        )
+        .await;
+        assert_eq!(body["correct"], true);
+        assert_eq!(body["done"], true);
+        assert!(card_rows(&state).await.is_empty());
+        let next = get_json(router(state.clone()), "/api/review/next").await;
+        assert!(next["card"].is_null());
+        assert_eq!(next["due"], 0);
+        // suppress unused closure warning
+    }
+
+    #[tokio::test]
+    async fn review_answer_unknown_card_is_404() {
+        let state = test_app().await;
+        let (status, body) = post_json(
+            router(state),
+            "/api/review/answer",
+            json!({"id": 999, "answer": 1}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(body.get("error").is_some());
+    }
+
+    #[tokio::test]
+    async fn review_answer_counts_once_in_stats() {
+        let state = test_app().await;
+        let before = state.db.stats().await.unwrap();
+        let app = router(state.clone());
+        post_json(
+            app.clone(),
+            "/api/answer",
+            json!({
+                "difficulty": "easy", "topic": "algebra",
+                "prompt": "2+2?", "correct_answer": 4, "answer": 5
+            }),
+        )
+        .await;
+        let id = get_json(router(state.clone()), "/api/review/next").await["card"]["id"]
+            .as_i64()
+            .unwrap();
+        let (_, body) = post_json(
+            router(state.clone()),
+            "/api/review/answer",
+            json!({"id": id, "answer": 4}),
+        )
+        .await;
+        let after = state.db.stats().await.unwrap();
+        // exactly one extra attempt (the review answer), from total 1 (the wrong practice answer)
+        assert_eq!(after.total, before.total + 2);
+        assert_eq!(body["stats"]["total"], after.total);
+    }
+
+    #[tokio::test]
+    async fn opens_database_created_before_review_feature() {
+        let dir = std::path::PathBuf::from("target");
+        let path = dir.join(format!("mathapp_old_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        // Simulate the pre-change database: create an empty file, then add the
+        // attempts table as it existed before the review feature (no topic
+        // column). Creating the file with std::fs avoids any sandbox issue
+        // around sqlite creating new files.
+        {
+            std::fs::File::create(&path).unwrap();
+            let url = format!("sqlite:{}", path.display());
+            let old = SqlitePool::connect(&url).await.unwrap();
+            sqlx::query(
+                "CREATE TABLE attempts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    difficulty TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    answer INTEGER NOT NULL,
+                    given INTEGER NOT NULL,
+                    correct INTEGER NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+                )",
+            )
+            .execute(&old)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO attempts (difficulty, prompt, answer, given, correct)
+                 VALUES ('easy', '1+1?', 2, 2, 1)",
+            )
+            .execute(&old)
+            .await
+            .unwrap();
+            // The pool is closed when it goes out of scope here.
+        }
+
+        // Opening with the new code must succeed, keep old data and add the
+        // topic column.
+        let db = Db::open(&format!("sqlite:{}", path.display()))
+            .await
+            .unwrap();
+        assert_eq!(db.stats().await.unwrap().total, 1);
+        db.add_mistake("algebra", "easy", "2+2?", 4).await.unwrap();
+        assert_eq!(db.review_due_count().await.unwrap(), 1);
+        let _ = std::fs::remove_file(&path);
     }
 }
