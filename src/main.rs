@@ -1107,4 +1107,90 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
+
+    #[tokio::test]
+    async fn topic_accuracy_is_weakest_first() {
+        let app = router(test_app().await);
+        let post = |body: &'static str| {
+            Request::post("/api/answer")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        // algebra: 3 attempts, 1 correct (33.3%)
+        app.clone()
+            .oneshot(post(
+                r#"{"prompt":"3x = 12","difficulty":"easy","topic":"algebra","answer":4,"correct_answer":4}"#,
+            ))
+            .await
+            .unwrap();
+        app.clone()
+            .oneshot(post(
+                r#"{"prompt":"3x = 12","difficulty":"easy","topic":"algebra","answer":99,"correct_answer":4}"#,
+            ))
+            .await
+            .unwrap();
+        app.clone()
+            .oneshot(post(
+                r#"{"prompt":"3x = 12","difficulty":"easy","topic":"algebra","answer":99,"correct_answer":4}"#,
+            ))
+            .await
+            .unwrap();
+        // limits: 2 attempts, 2 correct (100.0%)
+        app.clone()
+            .oneshot(post(
+                r#"{"prompt":"lim x sin(x)/x","difficulty":"medium","topic":"limits","answer":1,"correct_answer":1}"#,
+            ))
+            .await
+            .unwrap();
+        app.clone()
+            .oneshot(post(
+                r#"{"prompt":"lim x sin(x)/x","difficulty":"medium","topic":"limits","answer":1,"correct_answer":1}"#,
+            ))
+            .await
+            .unwrap();
+
+        let res = app
+            .oneshot(Request::get("/api/stats").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), 100_000)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        let topics = body["by_topic"].as_array().unwrap();
+        // "geometry" has no attempts and must be absent.
+        assert_eq!(topics.len(), 2);
+        assert_eq!(topics[0]["topic"], "algebra");
+        assert_eq!(topics[0]["total"], 3);
+        assert_eq!(topics[0]["correct"], 1);
+        let algebra_pct = topics[0]["accuracy_pct"].as_f64().unwrap();
+        assert!((algebra_pct - 33.3).abs() < 0.05, "got {}", algebra_pct);
+        assert_eq!(topics[1]["topic"], "limits");
+        assert_eq!(topics[1]["total"], 2);
+        assert_eq!(topics[1]["correct"], 2);
+        assert_eq!(topics[1]["accuracy_pct"].as_f64().unwrap(), 100.0);
+    }
+
+    #[tokio::test]
+    async fn topic_accuracy_empty_db_has_no_topic_rows() {
+        let app = router(test_app().await);
+        let res = app
+            .oneshot(Request::get("/api/stats").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), 100_000)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["total"], 0);
+        assert!(body["by_topic"].as_array().unwrap().is_empty());
+    }
 }

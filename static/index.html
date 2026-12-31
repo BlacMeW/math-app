@@ -366,6 +366,11 @@
         <thead><tr><th>Question</th><th>Your answer</th><th>Result</th></tr></thead>
         <tbody id="recent"><tr><td colspan="3" style="color:var(--muted)">Answer a question and your history will appear here ✏️</td></tr></tbody>
       </table>
+      <div style="height:16px"></div>
+      <table>
+        <thead><tr><th>Topic</th><th>Attempts</th><th>Correct</th><th>% correct</th></tr></thead>
+        <tbody id="byTopic"><tr><td colspan="4" style="color:var(--muted)">No topic data yet</td></tr></tbody>
+      </table>
     </div>
 
     <div class="card">
@@ -1180,6 +1185,19 @@ function renderStats(stats) {
     if (row.correct) streak++; else break;
   }
   $('statStreak').textContent = streak;
+  const topicBody = $('byTopic');
+  topicBody.innerHTML = '';
+  if (!stats.by_topic || stats.by_topic.length === 0) {
+    topicBody.innerHTML = '<tr><td colspan="4" style="color:var(--muted)">No topic data yet</td></tr>';
+  } else {
+    for (const t of stats.by_topic) {
+      const tr = document.createElement('tr');
+      tr.innerHTML = '<td></td><td>' + t.total + '</td><td>' + t.correct +
+        '</td><td>' + t.accuracy_pct + '%</td>';
+      tr.children[0].textContent = (TOPIC_INFO[t.topic] && TOPIC_INFO[t.topic].title) || t.topic;
+      topicBody.appendChild(tr);
+    }
+  }
   const tbody = $('recent');
   tbody.innerHTML = '';
   if (stats.recent.length === 0) {

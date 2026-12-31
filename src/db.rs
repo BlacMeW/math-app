@@ -15,12 +15,21 @@ pub struct Stats {
     pub correct: u64,
     pub accuracy_pct: f64,
     pub by_difficulty: Vec<DifficultyStats>,
+    pub by_topic: Vec<TopicStats>,
     pub recent: Vec<AttemptRow>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct DifficultyStats {
     pub difficulty: Difficulty,
+    pub total: u64,
+    pub correct: u64,
+    pub accuracy_pct: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TopicStats {
+    pub topic: String,
     pub total: u64,
     pub correct: u64,
     pub accuracy_pct: f64,
@@ -110,6 +119,16 @@ impl Db {
         .fetch_all(&self.0)
         .await?;
 
+        // Weakest topic first; ties broken by more attempts first.
+        // GROUP BY only returns topics that actually have attempts.
+        let topic_rows = sqlx::query_as::<_, (String, i64, i64)>(
+            "SELECT topic, COUNT(*), COALESCE(SUM(correct), 0)
+             FROM attempts GROUP BY topic
+             ORDER BY CAST(SUM(correct) AS REAL) / COUNT(*) ASC, COUNT(*) DESC",
+        )
+        .fetch_all(&self.0)
+        .await?;
+
         let recent_rows =
             sqlx::query_as::<_, (i64, String, String, String, i64, i64, i64, String)>(
                 "SELECT id, difficulty, topic, prompt, answer, given, correct, created_at
@@ -129,6 +148,15 @@ impl Db {
                     accuracy_pct: pct(correct as u64, total as u64),
                     correct: correct as u64,
                     difficulty: Difficulty::parse(&difficulty).unwrap_or(Difficulty::Easy),
+                    total: total as u64,
+                })
+                .collect(),
+            by_topic: topic_rows
+                .into_iter()
+                .map(|(topic, total, correct)| TopicStats {
+                    accuracy_pct: pct(correct as u64, total as u64),
+                    correct: correct as u64,
+                    topic,
                     total: total as u64,
                 })
                 .collect(),
