@@ -19,6 +19,7 @@ Offline algebra & calculus practice web app for students, with a built-in **Nanb
 | 💬 "Ask AI" chat | Free-form math questions answered by the local model |
 | ⚡ Streaming answers | Chat, hints and explanations stream token-by-token via SSE |
 | 🖼️ Interactive plots | Zoom in/out/reset on generated graphs, rendered on canvas |
+| 📈 Graphing calculator | Type any `f(x)` (GeoGebra-style) and see it plotted instantly — hover readout, drag to pan, scroll to zoom. Parsed by a small built-in expression parser; runs entirely in the browser |
 | 💭 Quick-prompt bubbles | One-tap starter questions per topic (prediction-style bubbles) |
 | 🎨 Redraw as a teacher | Tell the AI what's unclear and it redraws the visual explanation |
 | 🔽 Model download guidance | In-app banner with download link + status endpoint |
