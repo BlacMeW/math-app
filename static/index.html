@@ -92,6 +92,46 @@
   }
   .difficulty button.active { background: var(--accent); color: #0b1220; font-weight: 700; }
 
+  /* saved-questions star toggle */
+  #saveBtn {
+    padding: 6px 12px; border-radius: 999px; border: 1px solid var(--border);
+    background: transparent; color: var(--muted); cursor: pointer; font-size: 1rem; line-height: 1;
+  }
+  #saveBtn:hover { color: #fbbf24; border-color: #fbbf24; }
+  #saveBtn.starred { color: #fbbf24; border-color: #fbbf24; font-weight: 700; }
+
+  /* saved questions panel */
+  .saved-toolbar { display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; margin-bottom: 14px; }
+  .saved-toolbar label { font-size: .8rem; color: var(--muted); display: flex; flex-direction: column; gap: 4px; }
+  .saved-toolbar select {
+    padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border);
+    background: #0b1220; color: var(--text); font-size: .85rem;
+  }
+  .saved-empty { color: var(--muted); font-size: .9rem; padding: 8px 0; }
+  .saved-row { border-top: 1px solid var(--border-soft); padding: 10px 0; }
+  .saved-row:first-of-type { border-top: none; }
+  .saved-q { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+  .saved-prompt { font-size: 1.05rem; font-weight: 600; }
+  .saved-meta { font-size: .78rem; color: var(--muted); margin-top: 2px; }
+  .saved-note {
+    font-size: .85rem; color: var(--text); background: var(--card-2, rgba(148,163,184,.08));
+    border-left: 3px solid var(--accent); border-radius: 6px; padding: 6px 10px; margin-top: 8px;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .saved-note-actions { display: flex; gap: 8px; margin-top: 8px; }
+  .saved-note-actions button {
+    padding: 4px 12px; border-radius: 8px; border: 1px solid var(--border);
+    background: transparent; color: var(--muted); cursor: pointer; font-size: .78rem;
+  }
+  .saved-note-actions button:hover { color: var(--text); border-color: var(--accent); }
+  .saved-note-edit { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+  .saved-note-edit textarea {
+    width: 100%; box-sizing: border-box; padding: 8px; font-size: .85rem; border-radius: 8px;
+    border: 1px solid var(--border); background: #0b1220; color: var(--text); resize: vertical;
+  }
+  .saved-note-edit .saved-note-actions { margin-top: 0; }
+  .saved-error { color: var(--bad); font-size: .85rem; margin-top: 8px; }
+
   .equation {
     font-size: 2.1rem; text-align: center; margin: 1.1rem 0; font-weight: 700;
     letter-spacing: .03em; transition: opacity .2s, filter .2s;
@@ -428,6 +468,7 @@
         <button data-d="hard">Hard</button>
         <button class="ghost" id="reviewBtn" disabled>Review mistakes</button>
         <button class="ghost" id="examBtn">🎓 Start exam</button>
+        <button type="button" id="saveBtn" title="Save this question (☆/★)" aria-label="Save this question">☆</button>
       </div>
       <div class="equation" id="equation">Press Check answer to start</div>
       <div class="thinking" id="thinking" style="display:none">
@@ -444,6 +485,10 @@
       <div class="actions" id="wrongActions" style="display:none">
         <button class="primary" id="retryBtn">🔁 Try again</button>
         <button class="ghost" id="nextBtn">Next question ➡️</button>
+      </div>
+      <div class="actions" id="savedPracticeActions" style="display:none">
+        <button class="primary" id="savedNextBtn">Next question ➡️</button>
+        <button class="ghost" id="savedExitBtn">✕ Exit practice saved</button>
       </div>
       <div class="hint" id="hint"></div>
       <div class="explanation" id="explanation"></div>
@@ -501,6 +546,26 @@
     <div class="card" id="examList" style="display:none">
       <div class="section-header">🗂 Past exams</div>
       <div id="examListRows"></div>
+    </div>
+
+    <div class="card" id="savedPanel">
+      <div class="section-header">⭐ Saved questions</div>
+      <div class="saved-toolbar">
+        <label>Topic
+          <select id="savedTopicFilter"><option value="">All topics</option></select>
+        </label>
+        <label>Difficulty
+          <select id="savedDiffFilter">
+            <option value="">All</option>
+            <option value="easy">Easy</option>
+            <option value="medium">Medium</option>
+            <option value="hard">Hard</option>
+          </select>
+        </label>
+        <button class="ghost" id="practiceSavedBtn">▶ Practice saved</button>
+      </div>
+      <p class="saved-error" id="savedError" hidden></p>
+      <div id="savedList"></div>
     </div>
 
     <div class="visual" id="visual" style="display:none">
@@ -675,12 +740,20 @@ let examQ = null;         // current exam question from the API
 let examTimer = null;     // setInterval handle for the countdown
 let examAnswered = 0;     // questions answered so far in the running exam
 let profileEpoch = 0;     // bumped on profile switch; stale renders from older epochs are dropped
+let savedKeys = new Set();     // "topic|prompt|answer" of the profile's saved questions (star state cache)
+let savedPracticeMode = false; // true while a saved question is on screen for re-practice
+let savedPracticeQ = null;     // {id, prompt, topic, difficulty} of the current practice-saved question
+let savedAnswered = false;     // true once the current saved question has been graded; blocks a second submit
+let savedEmptyMsg = false;     // true while the "no saved questions match this filter" screen is up (not saved mode)
+let savedLastQId = null;       // id of the previous practice-saved question; Next avoids serving it twice in a row when 2+ questions match
 
 // ---- Per-profile state helpers ----
 function activeExamKey(){ return 'activeExam_' + profileId; }
 // Called when the active profile changes: re-render everything profile-scoped.
 async function onProfileChanged(){
-  await Promise.all([refreshStats(), refreshReview(), loadPastExams()]);
+  exitSavedPractice();
+  await Promise.all([refreshStats(), refreshReview(), loadPastExams(), refreshSaved()]);
+  refreshSavedCache();
 }
 // Clear exam state left over from a different profile (all profiles share the
 // screen; the running exam itself is guarded from profile switches by menu locking).
@@ -1234,7 +1307,8 @@ document.addEventListener('keydown', (e) => {
     const btn = document.querySelector(`.difficulty button[data-d="${d}"]`);
     if (btn) btn.click();
   } else if (e.key === 'n') {
-    if (!busy && !reviewMode) { $('feedback').textContent = ''; $('feedback').className = 'feedback'; nextQuestion(); }
+    if (savedPracticeMode) { if (!busy && savedAnswered) nextSavedQuestion(); }
+    else if (!busy && !reviewMode) { $('feedback').textContent = ''; $('feedback').className = 'feedback'; nextQuestion(); }
   } else if (e.key === 'h') {
     if (!$('hintBtn').disabled) $('hintBtn').click();
   } else if (e.key === 'e') {
@@ -1247,7 +1321,9 @@ document.addEventListener('keydown', (e) => {
   } else if (e.key === 'Enter') {
     if (t === 'BUTTON') return;
     if (busy) return;
-    if (reviewMode) {
+    if (savedPracticeMode) {
+      if (savedAnswered) nextSavedQuestion();
+    } else if (reviewMode) {
       if ($('feedback').className === 'feedback ok' && $('answer').value.trim() !== '') $('submitBtn').click();
     } else if ($('feedback').className === 'feedback ok' && $('submitBtn').disabled) {
       $('feedback').textContent = ''; $('feedback').className = 'feedback';
@@ -1334,6 +1410,7 @@ $('submitBtn').addEventListener('click', () => {
     inp.focus();
     return;
   }
+  if (savedPracticeMode && savedPracticeQ) { if (savedAnswered) return; submitSavedAnswer(num); return; }
   if (reviewMode && reviewCard) { submitReview(num); return; }
   submit(num);
 });
@@ -1393,6 +1470,7 @@ function showReviewCard(card) {
   $('equation').prepend(meta);
   $('submitBtn').disabled = false;
   $('submitBtn').textContent = 'Check answer';
+  updateSaveBtn();
   $('answer').focus();
 }
 
@@ -1445,6 +1523,460 @@ async function exitReview() {
 
 $('reviewBtn').addEventListener('click', () => { if (!reviewMode) enterReview(); });
 
+// ---- Topic list shared by exam and saved-question filters ----
+
+const EXAM_TOPICS = [
+  ['algebra', 'Algebra'],
+  ['derivatives', 'Derivatives'],
+  ['limits', 'Limits'],
+  ['integrals', 'Integrals'],
+  ['linear_algebra', 'Linear algebra'],
+  ['vectors', 'Vectors'],
+  ['sequences', 'Sequences'],
+  ['optimization', 'Optimization'],
+  ['probability', 'Probability'],
+  ['systems', 'Systems of equations'],
+  ['trig', 'Trigonometry'],
+  ['polynomials', 'Polynomials'],
+];
+
+// ---- Saved questions (star toggle, panel, notes, practice saved) ----
+
+function savedKeyOf(q) { return q.topic + '|' + q.prompt + '|' + String(q.answer); }
+
+// Reload the profile's saved-question keys so the ☆ button matches reality
+// whenever a question appears (the toggle cache alone can go stale).
+async function refreshSavedCache() {
+  const e = profileEpoch;
+  try {
+    const res = await apiFetch('/api/saved');
+    const data = await res.json();
+    if (e !== profileEpoch) return;
+    savedKeys = new Set((data.items || []).map(savedKeyOf));
+  } catch { /* keep the previous cache */ }
+  updateSaveBtn();
+}
+
+// The ☆ button only makes sense for a fresh practice/review question.
+function saveTarget() {
+  if (examMode || savedPracticeMode || busy) return null;
+  if (reviewMode && reviewCard) return reviewCard;
+  if (current && !reviewMode) return current;
+  return null;
+}
+
+function updateSaveBtn() {
+  const btn = $('saveBtn');
+  if (!btn) return;
+  const q = saveTarget();
+  const starred = !!q && savedKeys.has(savedKeyOf(q));
+  btn.textContent = starred ? '★' : '☆';
+  btn.classList.toggle('starred', starred);
+  btn.disabled = !q;
+  btn.title = starred ? 'Remove from saved (★)' : 'Save this question (☆)';
+}
+
+$('saveBtn').addEventListener('click', async () => {
+  const q = saveTarget();
+  if (!q) return;
+  const key = savedKeyOf(q);
+  const btn = $('saveBtn');
+  btn.disabled = true;
+  try {
+    const res = await apiFetch('/api/saved', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ topic: q.topic, difficulty: q.difficulty, prompt: q.prompt, answer: q.answer })
+    });
+    const data = await res.json();
+    if (res.ok) {
+      if (data.saved) savedKeys.add(key); else savedKeys.delete(key);
+    } else {
+      showToast(data.error || 'Could not update saved questions');
+    }
+  } catch {
+    showToast('Could not reach the server');
+  } finally {
+    updateSaveBtn();
+    refreshSaved();
+  }
+});
+
+function buildSavedTopicFilter() {
+  const sel = $('savedTopicFilter');
+  for (const [v, l] of EXAM_TOPICS) {
+    const opt = document.createElement('option');
+    opt.value = v; opt.textContent = l;
+    sel.appendChild(opt);
+  }
+}
+
+function savedTopicLabel(v) {
+  const hit = EXAM_TOPICS.find(([x]) => x === v);
+  return hit ? hit[1] : v;
+}
+
+function showSavedError(msg) {
+  const el = $('savedError');
+  if (!el) return;
+  el.textContent = msg || '';
+  el.hidden = !msg;
+}
+
+async function refreshSaved() {
+  const e = profileEpoch;   // stale guard: drop late responses from an older profile
+  const params = new URLSearchParams();
+  const t = $('savedTopicFilter').value;
+  const d = $('savedDiffFilter').value;
+  if (t) params.set('topic', t);
+  if (d) params.set('difficulty', d);
+  const qs = params.toString();
+  showSavedError('');
+  try {
+    const res = await apiFetch('/api/saved' + (qs ? '?' + qs : ''));
+    const data = await res.json();
+    if (e !== profileEpoch) return;
+    if (!res.ok) { showSavedError(data.error || 'Could not load saved questions'); return; }
+    renderSavedList(data.items || []);
+  } catch {
+    if (e !== profileEpoch) return;
+    showSavedError('Could not reach the server');
+  }
+}
+
+function renderSavedList(items) {
+  const box = $('savedList');
+  box.textContent = '';
+  if (!items.length) {
+    const p = document.createElement('div');
+    p.className = 'saved-empty';
+    p.textContent = savedFilterActive()
+      ? 'No saved questions match this filter.'
+      : 'No saved questions yet — tap ☆ on any question.';
+    box.appendChild(p);
+    return;
+  }
+  for (const it of items) box.appendChild(buildSavedRow(it));
+}
+
+function buildSavedRow(item) {
+  const row = document.createElement('div');
+  row.className = 'saved-row';
+
+  const q = document.createElement('div');
+  q.className = 'saved-q';
+  const left = document.createElement('div');
+  const promptEl = document.createElement('div');
+  promptEl.className = 'saved-prompt';
+  setMath(promptEl, item.prompt);   // XSS-safe: textContent + KaTeX
+  const meta = document.createElement('div');
+  meta.className = 'saved-meta';
+  meta.textContent = savedTopicLabel(item.topic) + ' · ' + item.difficulty;
+  left.appendChild(promptEl);
+  left.appendChild(meta);
+  const unsave = document.createElement('button');
+  unsave.type = 'button';
+  unsave.className = 'ghost';
+  unsave.textContent = '✕ Remove';
+  unsave.addEventListener('click', async () => {
+    unsave.disabled = true;
+    try {
+      await apiFetch('/api/saved', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ topic: item.topic, difficulty: item.difficulty, prompt: item.prompt, answer: item.answer })
+      });
+      savedKeys.delete(savedKeyOf(item));
+      updateSaveBtn();
+    } catch { /* panel refresh below reports server trouble */ }
+    refreshSaved();
+  });
+  q.appendChild(left);
+  q.appendChild(unsave);
+  row.appendChild(q);
+
+  // Note display (plain text only — a note containing HTML must show as text).
+  const note = document.createElement('div');
+  note.className = 'saved-note';
+  if (item.note) note.textContent = item.note;
+  row.appendChild(note);
+
+  const actions = document.createElement('div');
+  actions.className = 'saved-note-actions';
+  const editBtn = document.createElement('button');
+  editBtn.type = 'button';
+  editBtn.textContent = item.note ? 'Edit note' : 'Add note';
+  editBtn.addEventListener('click', () => openNoteEditor(row, item, note));
+  actions.appendChild(editBtn);
+  if (item.note) {
+    const clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.textContent = 'Delete note';
+    clearBtn.addEventListener('click', () => saveNote(item.id, null, note));
+    actions.appendChild(clearBtn);
+  }
+  row.appendChild(actions);
+  return row;
+}
+
+function openNoteEditor(row, item, noteEl) {
+  const existing = row.querySelector('.saved-note-edit');
+  if (existing) existing.remove();
+  const edit = document.createElement('div');
+  edit.className = 'saved-note-edit';
+  const ta = document.createElement('textarea');
+  ta.maxLength = 500;
+  ta.rows = 3;
+  ta.value = item.note || '';
+  const btnRow = document.createElement('div');
+  btnRow.className = 'saved-note-actions';
+  const saveBtn = document.createElement('button');
+  saveBtn.type = 'button';
+  saveBtn.textContent = 'Save note';
+  saveBtn.addEventListener('click', () => {
+    const v = ta.value;
+    if ([...v].length > 500) { showSavedError('Note is too long (max 500 characters)'); return; }
+    saveNote(item.id, v, noteEl);
+  });
+  const cancelBtn = document.createElement('button');
+  cancelBtn.type = 'button';
+  cancelBtn.textContent = 'Cancel';
+  cancelBtn.addEventListener('click', () => edit.remove());
+  btnRow.appendChild(saveBtn);
+  btnRow.appendChild(cancelBtn);
+  edit.appendChild(ta);
+  edit.appendChild(btnRow);
+  row.appendChild(edit);
+  ta.focus();
+}
+
+async function saveNote(id, note, noteEl) {
+  try {
+    const res = await apiFetch('/api/saved/' + id, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ note })
+    });
+    if (res.status === 400) { showSavedError('Note is too long (max 500 characters)'); return; }
+    if (!res.ok) { showSavedError('Could not save the note'); return; }
+    refreshSaved();
+  } catch {
+    showSavedError('Could not reach the server');
+  }
+}
+
+// ---- Practice saved mode ----
+
+// The saved panel's filters decide which questions practice-saved may draw from.
+function savedNextUrl() {
+  const params = new URLSearchParams();
+  const t = $('savedTopicFilter').value;
+  const d = $('savedDiffFilter').value;
+  if (t) params.set('topic', t);
+  if (d) params.set('difficulty', d);
+  const qs = params.toString();
+  return '/api/saved/next' + (qs ? '?' + qs : '');
+}
+
+function savedFilterActive() {
+  return $('savedTopicFilter').value !== '' || $('savedDiffFilter').value !== '';
+}
+
+function applySavedPracticeChrome(on) {
+  $('practiceHeader').textContent = on ? '⭐ Practice saved' : 'Practice & Problem Solving';
+  $('saveBtn').style.display = on ? 'none' : '';
+  $('explainBtn').style.display = on ? 'none' : '';
+  $('savedPracticeActions').style.display = 'none';
+  // Re-arm Next: a round that ran out of matching questions disables it, and
+  // that state must not survive into the next session.
+  $('savedNextBtn').disabled = false;
+}
+
+async function startSavedPractice() {
+  if (busy || reviewMode || examMode || savedPracticeMode) return;
+  try {
+    const res = await apiFetch(savedNextUrl());
+    if (res.status === 404) {
+      showToast(savedFilterActive()
+        ? 'No saved questions match this filter.'
+        : 'No saved questions yet — tap ☆ on any question');
+      return;
+    }
+    const data = await res.json();
+    if (res.status !== 200 || !data.question) return;
+    savedPracticeMode = true;
+    savedPracticeQ = data.question;
+    const q = savedPracticeQ;
+    $('hint').textContent = ''; $('answer').value = '';
+    $('explanation').textContent = ''; $('explanation').style.display = 'none';
+    $('wrongActions').style.display = 'none';
+    $('feedback').textContent = ''; $('feedback').className = 'feedback';
+    hideVisual();
+    applySavedPracticeChrome(true);
+    // Exit must be reachable before answering; Next only appears useful after
+    // grading, so keep it disabled until the answer is submitted.
+    $('savedNextBtn').disabled = true;
+    $('savedPracticeActions').style.display = '';
+    savedLastQId = q.id ?? null;   // baseline so Next never repeats the opening question
+    setMath($('equation'), q.prompt);
+    const meta = document.createElement('div');
+    meta.style.cssText = 'font-size:0.85rem;color:var(--muted);margin-bottom:0.4rem;';
+    meta.textContent = savedTopicLabel(q.topic) + ' · ' + q.difficulty + ' — saved question';
+    $('equation').prepend(meta);
+    updateSaveBtn();
+    savedAnswered = false;
+    savedEmptyMsg = false;
+    $('submitBtn').disabled = false;
+    $('answer').focus();
+  } catch {
+    showToast('Could not reach the server');
+  }
+}
+
+async function submitSavedAnswer(num) {
+  if (savedAnswered) return;   // one grade per question — no double counting
+  busy = true;
+  $('feedback').textContent = ''; $('feedback').className = 'feedback';
+  $('submitBtn').disabled = true;
+  try {
+    const res = await apiFetch('/api/saved/answer', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: savedPracticeQ.id, answer: num })
+    });
+    if (res.status === 404) {
+      showToast('That saved question is gone');
+      await exitSavedPractice();
+      return;
+    }
+    const data = await res.json();
+    renderStats(data.stats);   // saved-practice answers count toward normal stats
+    if (data.correct) {
+      $('feedback').textContent = 'Correct! 🎉';
+      $('feedback').className = 'feedback ok';
+    } else {
+      $('feedback').textContent = 'Not quite — keep practicing.';
+      $('feedback').className = 'feedback bad';
+    }
+    // Stay on this question so the result is readable; Next advances.
+    savedAnswered = true;
+    $('answer').value = '';
+    $('savedNextBtn').disabled = false;
+    $('savedPracticeActions').style.display = '';
+  } catch {
+    // Server trouble must not strand the user: re-enable Check answer (with the
+    // typed answer intact) so they can retry the same submission.
+    $('feedback').textContent = 'Could not reach the server';
+    $('feedback').className = 'feedback bad';
+    $('submitBtn').disabled = false;
+    $('savedPracticeActions').style.display = '';
+    $('answer').focus();
+  } finally {
+    busy = false;
+  }
+}
+
+async function nextSavedQuestion() {
+  // Reset the per-question state before fetching, so a failed fetch leaves the
+  // screen clean rather than showing a stale graded question.
+  savedAnswered = false;
+  // Keep the row visible (Exit reachable, Next disabled until graded): hiding it
+  // would strand the user on a fetch failure with no way back out.
+  $('savedNextBtn').disabled = true;
+  $('savedPracticeActions').style.display = '';
+  $('feedback').textContent = ''; $('feedback').className = 'feedback';
+  $('submitBtn').disabled = true;
+  try {
+    // With 2+ matching questions, never serve the same one twice in a row:
+    // retry a bounded number of times if the server returns savedLastQId again.
+    // With a single saved question the server can only return it, so accept it.
+    let data = null;
+    let res = null;
+    for (let attempt = 0; attempt < 20; attempt++) {
+      res = await apiFetch(savedNextUrl());
+      if (res.status === 404) break;
+      data = await res.json();
+      if (!data.question || data.question.id !== savedLastQId) break;
+      if (attempt === 19) break;   // only one question (or server stuck): accept it
+    }
+    // Running out of questions (or an empty filter result) is a message, not an
+    // exit: the user chooses when to leave practice-saved. Keep the Exit button
+    // reachable — in saved mode Save/Explain are hidden, so this row is the only
+    // way back out.
+    if (res.status === 404 || !data.question) {
+      savedPracticeQ = null;
+      savedLastQId = null;
+      $('equation').textContent = 'No saved questions match this filter.';
+      $('answer').value = '';
+      // Nothing to answer: the mode flag must not stay true, or '▶ Practice
+      // saved' becomes a silent no-op behind the savedPracticeMode guard. The
+      // message stays on screen and Exit stays reachable, so the user still
+      // chooses when to leave.
+      savedPracticeMode = false;
+      savedEmptyMsg = true;
+      $('practiceHeader').textContent = 'Practice & Problem Solving';
+      $('saveBtn').style.display = '';
+      $('explainBtn').style.display = '';
+      $('savedNextBtn').disabled = true;
+      $('savedPracticeActions').style.display = '';
+      return;
+    }
+    savedPracticeQ = data.question;
+    savedLastQId = savedPracticeQ.id ?? null;
+    savedEmptyMsg = false;
+    $('hint').textContent = ''; $('answer').value = '';
+    $('explanation').textContent = ''; $('explanation').style.display = 'none';
+    setMath($('equation'), savedPracticeQ.prompt);
+    const meta = document.createElement('div');
+    meta.style.cssText = 'font-size:0.85rem;color:var(--muted);margin-bottom:0.4rem;';
+    meta.textContent = savedTopicLabel(savedPracticeQ.topic) + ' · ' + savedPracticeQ.difficulty + ' — saved question';
+    $('equation').prepend(meta);
+    $('submitBtn').disabled = false;
+    $('savedNextBtn').disabled = true;   // Next again only after this one is graded
+    $('savedPracticeActions').style.display = '';
+    $('answer').focus();
+  } catch {
+    // Server trouble: report it and keep Exit reachable so the user is not
+    // stuck. Every call site of nextSavedQuestion() runs only after a grade
+    // (savedAnswered was true on entry), so if the fetch failed the question on
+    // screen is the old, already-graded one — restore post-grade state (Next
+    // retryable) and keep Check answer disabled; resubmitting it would be
+    // rejected by the savedAnswered guard anyway.
+    $('feedback').textContent = 'Could not reach the server';
+    $('feedback').className = 'feedback bad';
+    savedAnswered = true;
+    $('savedNextBtn').disabled = false;
+    $('submitBtn').disabled = true;
+    $('savedPracticeActions').style.display = '';
+  }
+}
+
+async function exitSavedPractice() {
+  savedPracticeMode = false;
+  savedPracticeQ = null;
+  savedAnswered = false;
+  savedEmptyMsg = false;
+  savedLastQId = null;
+  applySavedPracticeChrome(false);
+  // A graded round (or an exhausted filter) disables Check answer; restore it
+  // here rather than relying on nextQuestion() to do it for us.
+  $('submitBtn').disabled = false;
+  await refreshSavedCache();
+  await nextQuestion();
+}
+
+$('practiceSavedBtn').addEventListener('click', startSavedPractice);
+$('savedNextBtn').addEventListener('click', () => {
+  if (savedAnswered && savedPracticeMode) nextSavedQuestion();
+});
+$('savedExitBtn').addEventListener('click', () => {
+  // Also valid from the "no saved questions match this filter" message, which is
+  // deliberately not flagged as saved mode but still needs a way back out.
+  if (savedPracticeMode || savedEmptyMsg) exitSavedPractice();
+});
+$('savedTopicFilter').addEventListener('change', refreshSaved);
+$('savedDiffFilter').addEventListener('change', refreshSaved);
+
 $('retryBtn').addEventListener('click', () => {
   answered = false; $('submitBtn').disabled = false;
   $('feedback').textContent = ''; $('feedback').className = 'feedback';
@@ -1461,6 +1993,11 @@ async function nextQuestion() {
   busy = true;
   wrongAttempts = 0;
   answered = false;
+  if (reviewMode || reviewCard) { reviewMode = false; reviewCard = null; applyReviewChrome(false); }
+  // savedEmptyMsg matters too: the "No saved questions match this filter." screen
+  // is no longer in saved mode but still leaves #savedPracticeActions on screen,
+  // so a normal question reached via N/Enter must tear that row down as well.
+  if (savedPracticeMode || savedEmptyMsg) { savedPracticeMode = false; savedPracticeQ = null; savedAnswered = false; savedEmptyMsg = false; applySavedPracticeChrome(false); }
   $('hint').textContent = ''; $('answer').value = '';
   $('explanation').textContent = ''; $('explanation').style.display = 'none';
   $('wrongActions').style.display = 'none';
@@ -1472,6 +2009,7 @@ async function nextQuestion() {
   $('thinkingText').textContent = 'Loading question…';
   $('thinking').style.display = 'flex';
   $('equation').classList.add('dim');
+  updateSaveBtn();
   try {
     const res = await apiFetch('/api/question', {
       method: 'POST',
@@ -1489,6 +2027,7 @@ async function nextQuestion() {
     $('thinking').style.display = 'none';
     $('equation').classList.remove('dim');
     $('submitBtn').disabled = false;
+    updateSaveBtn();
     if (typeof refreshBubbles === 'function') refreshBubbles();
   }
 }
@@ -2094,6 +2633,9 @@ if (urlDiff && document.querySelector(`.difficulty button[data-d="${urlDiff}"]`)
 nextQuestion();
 checkModelStatus();
 refreshReview();
+buildSavedTopicFilter();
+refreshSaved();
+refreshSavedCache();
 function refreshStats() {
   const e = profileEpoch;   // stale guard: drop late responses from an older profile
   return apiFetch('/api/stats').then(r => r.json()).then(s => {
@@ -2105,12 +2647,6 @@ refreshStats();
 initProfileMenu();
 
 // ============================ Exam mode ============================
-const EXAM_TOPICS = [
-  ['algebra','Algebra'],['derivatives','Derivatives'],['limits','Limits'],
-  ['integrals','Integrals'],['linear_algebra','Linear algebra'],['vectors','Vectors'],
-  ['sequences','Sequences'],['optimization','Optimization'],['probability','Probability'],
-  ['systems','Systems'],['trig','Trig'],['polynomials','Polynomials']
-];
 
 function buildExamTopics(){
   const box = $('examTopics');
@@ -2138,6 +2674,10 @@ function applyExamChrome(){
     if (!inExam) delete b.dataset.preDisabled;
   });
   const ex = $('examBtn'); if (ex) ex.disabled = inExam;
+  // Saved-question UI stays out of the way while an exam is on screen.
+  const sb = $('saveBtn'); if (sb) { sb.disabled = inExam; sb.style.display = inExam ? 'none' : ''; }
+  const sp = $('savedPanel'); if (sp) sp.style.display = inExam ? 'none' : '';
+  const psb = $('practiceSavedBtn'); if (psb) psb.disabled = inExam;
   document.querySelectorAll('.difficulty button[data-d]').forEach(b=>{ b.disabled = inExam; });
   const kbd = document.querySelector('.kbd-hint');
   if (inExam) { examModePrevDisplay = examModePrevDisplay ?? kbd.style.display; kbd.style.display='none'; }
