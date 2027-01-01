@@ -319,22 +319,57 @@
 
   /* graphing calculator (GeoGebra-like, client-side) */
   .calc { margin-top: 4px; }
+  .calc-split { display: flex; gap: 14px; align-items: stretch; }
+  .calc-side { flex: 0 0 250px; display: flex; flex-direction: column; min-width: 0; }
+  .calc-side-head {
+    display: flex; align-items: center; justify-content: space-between;
+    margin-bottom: 8px;
+  }
+  .calc-side-title { font-size: .85rem; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  .calc-side-head button {
+    width: 30px; height: 30px; padding: 0; font-size: 1.05rem; line-height: 1;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  #calcExprs { display: flex; flex-direction: column; gap: 8px; }
+  .calc-row {
+    display: flex; align-items: flex-start; gap: 7px;
+  }
+  .calc-row-color {
+    flex: 0 0 auto; width: 18px; height: 18px; margin-top: 8px; padding: 0;
+    border-radius: 50%; border: 2px solid currentColor; cursor: pointer;
+    background: currentColor; transition: opacity .12s, transform .08s;
+  }
+  .calc-row-color:hover { transform: scale(1.12); }
+  .calc-row.off .calc-row-color { background: transparent; opacity: .45; }
+  .calc-row-input {
+    flex: 1 1 auto; min-width: 0; font: inherit; font-size: .9rem; color: var(--text);
+    background: var(--card-2); border: 1px solid var(--border); border-radius: 9px;
+    padding: .5rem .65rem;
+  }
+  .calc-row-input:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px rgba(56,189,248,.25); }
+  .calc-row.off .calc-row-input { opacity: .55; }
+  .calc-row-del {
+    flex: 0 0 auto; width: 26px; height: 26px; margin-top: 5px; padding: 0;
+    border: 1px solid var(--border-soft); border-radius: 8px; background: none;
+    color: var(--muted); cursor: pointer; font-size: .85rem; line-height: 1;
+  }
+  .calc-row-del:hover { border-color: var(--bad); color: var(--bad); }
+  .calc-row-err {
+    flex-basis: 100%; margin: 2px 0 0 25px;
+    color: var(--bad); font-size: .78rem; line-height: 1.3;
+  }
+  .calc-row.has-err { flex-wrap: wrap; }
+  .calc-row.has-err .calc-row-input { border-color: var(--bad); }
   .calc .canvas-wrap {
     position: relative;
-    background: #0a1120; border: 1px solid var(--border-soft);
+    background: #fff; border: 1px solid var(--border-soft);
     border-radius: 12px; padding: 10px;
   }
-  .calc canvas { width: 100%; height: 360px; display: block; border-radius: 8px; outline: none; cursor: crosshair; }
+  .calc-graph-side { flex: 1 1 auto; min-width: 0; display: flex; }
+  .calc-graph-side .canvas-wrap { flex: 1 1 auto; }
+  .calc canvas { width: 100%; height: 480px; display: block; border-radius: 8px; outline: none; cursor: crosshair; background: #fff; }
   .calc canvas:focus-visible { box-shadow: 0 0 0 2px rgba(89, 179, 255, 0.55); }
-  .calc-bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; margin-bottom: 10px; }
-  .calc-expr { flex: 1 1 260px; display: flex; align-items: center; gap: 8px; font-size: .9rem; color: var(--muted); }
-  .calc-expr input {
-    flex: 1; font: inherit; color: var(--text); background: var(--card-2);
-    border: 1px solid var(--border); border-radius: 9px; padding: .55rem .75rem;
-  }
-  .calc-expr input:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px rgba(56,189,248,.25); }
-  .calc-error { color: var(--bad); font-size: .82rem; margin: 0 0 8px; }
-  .calc-error[hidden] { display: none; }
+  .calc-side .bubble-row { margin-top: 12px; }
 
   /* suggestion bubbles (topic-aware + quick prompts) */
   .bubble-row { margin-top: 10px; display: flex; flex-wrap: wrap; gap: 8px; }
@@ -356,6 +391,10 @@
     .main { padding: 24px 18px 40px; }
     .stats-row { flex-wrap: wrap; }
     .stat { min-width: 40%; }
+    .calc-split { flex-direction: column; }
+    .calc-graph-side { order: -1; }
+    .calc-side { flex: 1 1 auto; }
+    .calc canvas { height: 300px; }
   }
   /* ---------- profile switcher ---------- */
   .profile-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: -10px 0 20px; }
@@ -611,22 +650,24 @@
     <div class="calc" id="calc">
       <div class="card">
         <div class="section-header">📈 Graphing calculator</div>
-        <div class="calc-bar">
-          <label class="calc-expr">f(x) =
-            <input type="text" id="calcExpr" value="sin(x)" placeholder="e.g. x^2 - 4, sin(x), e^(-x^2)"
-                   autocomplete="off" spellcheck="false">
-          </label>
-          <button class="primary" id="calcPlotBtn" type="button">Plot</button>
-          <button class="ghost" id="calcClearBtn" type="button">Clear</button>
-        </div>
-        <p class="calc-error" id="calcError" hidden></p>
-        <div class="bubble-row" id="calcPresets"></div>
+        <div class="calc-split">
+          <div class="calc-side">
+            <div class="calc-side-head">
+              <span class="calc-side-title">Functions</span>
+              <button class="primary" id="calcAddBtn" type="button" title="Add a function">+</button>
+            </div>
+            <div id="calcExprs"></div>
+            <div class="bubble-row" id="calcPresets"></div>
+          </div>
+          <div class="calc-graph-side">
         <div class="canvas-wrap">
           <canvas id="calcGraph" tabindex="0"></canvas>
           <div class="canvas-controls">
             <button id="calcZoomInBtn" type="button" title="Zoom in">+</button>
             <button id="calcZoomOutBtn" type="button" title="Zoom out">&#8722;</button>
             <button id="calcResetBtn" type="button" title="Reset view">&#8634;</button>
+          </div>
+        </div>
           </div>
         </div>
         <div class="kbd-hint">Supported: <code>+ - * / ^</code>, parentheses, <code>x</code>, <code>pi</code>, <code>e</code>,
@@ -2976,9 +3017,12 @@ resumeExam().then(resumed => { if (!resumed) loadPastExams(); });
 
 const CALC_HOME = { x_min: -10, x_max: 10, y_min: -6, y_max: 6 };
 
-// Separate state for the calculator canvas.
-let calcFn = null;          // compiled f(x) -> number, or null when nothing valid is plotted
-let calcExprText = '';      // the expression currently drawn
+// Separate state for the calculator canvas. Each item is one plotted function:
+// {expr, visible, color, fn (compiled or null), err (message or '')}.
+const CALC_PALETTE = ['#0b62d6', '#e53935', '#2e7d32', '#8e24aa', '#f57c00',
+  '#00838f', '#c2185b', '#5d4037', '#455a64', '#7cb342'];
+const CALC_STORAGE_KEY = 'calcGraphItems';
+let calcItems = [];         // list of function rows
 let calcView = null;        // {x_min,x_max,y_min,y_max}
 let calcHover = null;       // {x, y} world coords or null
 let calcDrag = null;        // {startX, startY, view} while panning
@@ -3013,7 +3057,20 @@ function calcTokenize(src) {
     if (isAlpha(c)) {
       let j = i;
       while (j < n && isAlpha(src[j])) j++;
-      toks.push({ t: 'name', v: src.slice(i, j).toLowerCase() });
+      let name = src.slice(i, j).toLowerCase();
+      // Names may carry digits: log2, log10, atan2. Only merge the digits when
+      // the combined name is a known function AND is immediately called with "(",
+      // so "log2x" or "x2" still behave like before (implicit multiplication).
+      if (src[j] >= '0' && src[j] <= '9') {
+        let d = j;
+        while (d < n && src[d] >= '0' && src[d] <= '9') d++;
+        const candidate = name + src.slice(j, d);
+        if ((CALC_FNS1[candidate] !== undefined || CALC_FNS2[candidate] !== undefined) && src[d] === '(') {
+          name = candidate;
+          j = d;
+        }
+      }
+      toks.push({ t: 'name', v: name });
       i = j; continue;
     }
     if ('+-*/^(),'.indexOf(c) >= 0) { toks.push({ t: c }); i++; continue; }
@@ -3036,7 +3093,7 @@ const CALC_FNS1 = {
   asin: Math.asin, acos: Math.acos, atan2: Math.atan2,
   sinh: Math.sinh, cosh: Math.cosh, tanh: Math.tanh,
   sqrt: Math.sqrt, cbrt: Math.cbrt, abs: Math.abs,
-  ln: Math.log, log: Math.log10, log2: Math.log2, exp: Math.exp,
+  ln: Math.log, log: Math.log10, log10: Math.log10, log2: Math.log2, exp: Math.exp,
   floor: Math.floor, ceil: Math.ceil, round: Math.round,
   sign: Math.sign, min: Math.min, max: Math.max
 };
@@ -3061,14 +3118,20 @@ function calcCompile(source) {
     if (prev) {
       // A bare function name ("sin x", "sqrt 2") takes the next value as its
       // argument, so no implicit multiplication is inserted there.
+      // Peek at the *emitted* tail (toks2): an implicit "*" may already sit
+      // between the name and "(", and that must not hide the fact that "("
+      // directly follows the name (a function call).
+      let m = toks2.length - 1;
+      if (m >= 0 && toks2[m].t === '*') m--;
       const prevIsBareFnCall = prev.t === 'name' && CALC_FNS1[prev.v] !== undefined
-        && !(toks[k] && toks[k].t === '(');
+        && !(toks2[m] && toks2[m].t === '(');
       const prevEndsValue = prev.t === 'num' || prev.t === ')' || (prev.t === 'name' && isValueName(prev.v) && !prevIsBareFnCall);
       let curStartsValue;
       if (cur.t === '(') {
-        // "(" is an argument list after a function header, or a grouped
-        // expression; only the latter starts a new operand.
-        curStartsValue = !(prev.t === 'name');
+        // "(" after ")" starts a new operand ((x+1)(x-1)); after a number or a
+        // value name (x, pi, e) it is implicit multiplication (2(x+1), x(x+1));
+        // after a function header it is the argument list and takes no operator.
+        curStartsValue = prev.t === ')' || prev.t === 'num' || (prev.t === 'name' && isValueName(prev.v));
       } else if (cur.t === 'num') {
         curStartsValue = true;
       } else if (cur.t === 'name') {
@@ -3103,13 +3166,12 @@ function calcCompile(source) {
 
   function parseTerm() {
     let node = parseUnary();
-    while (at('*') || at('/') || at(',')) {
+    while (at('*') || at('/')) {
       const op = next().t;
       const rhs = parseUnary();
       const l = node, r = rhs;
       if (op === '*') node = (x) => l(x) * r(x);
-      else if (op === '/') node = (x) => l(x) / r(x);
-      else node = (x) => CALC_FNS2.max(l(x), r(x)); // stray comma falls back to max()
+      else node = (x) => l(x) / r(x);
     }
     return node;
   }
@@ -3149,7 +3211,7 @@ function calcCompile(source) {
       const name = tk.v;
       if (name === 'x' || name === 't') return (x) => x;
       if (Object.prototype.hasOwnProperty.call(CALC_CONSTS, name)) { const v = CALC_CONSTS[name]; return () => v; }
-      const fn = CALC_FNS1[name];
+      const fn = CALC_FNS1[name] || (name === 'atan2' ? Math.atan2 : undefined);
       if (!fn) throw new Error('Unknown function or variable "' + tk.v + '"');
       if (at('(')) {
         next();
@@ -3158,11 +3220,15 @@ function calcCompile(source) {
           next();
           const b = parseExpr();
           expect(')', 'a closing ")"');
-          if (!CALC_FNS2[name]) throw new Error(name + '() takes two arguments');
-          const g = CALC_FNS2[name];
-          return (x) => g(a(x), b(x));
+          if (CALC_FNS2[name]) {
+            const g = CALC_FNS2[name];
+            return (x) => g(a(x), b(x));
+          }
+          throw new Error(name + '() takes one argument');
         }
         expect(')', 'a closing ")"');
+        if (!fn) throw new Error(name + '() takes two arguments');
+        if ((name === 'min' || name === 'max')) throw new Error(name + '() takes two arguments');
         return (x) => fn(a(x));
       }
       // Bare function name without parentheses, e.g. "sin x" or "sqrt 2".
@@ -3182,18 +3248,60 @@ function calcCompile(source) {
   return fn;
 }
 
-function calcShowError(msg) {
-  const el = $('calcError');
-  if (!el) return;
-  el.textContent = msg;
-  el.hidden = false;
+// ---- Persistence ----
+function calcSaveList() {
+  try {
+    localStorage.setItem(CALC_STORAGE_KEY, JSON.stringify(
+      calcItems.map((it) => ({ expr: it.expr, visible: it.visible }))
+    ));
+  } catch (e) { /* storage full/blocked: plotting still works */ }
 }
 
-function calcHideError() {
-  const el = $('calcError');
-  if (!el) return;
-  el.textContent = '';
-  el.hidden = true;
+function calcLoadList() {
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(CALC_STORAGE_KEY) || 'null'); } catch (e) { saved = null; }
+  calcItems = [];
+  if (Array.isArray(saved)) {
+    saved.forEach((it, idx) => {
+      if (!it || typeof it.expr !== 'string') return;
+      calcItems.push(calcMakeItem(it.expr, it.visible !== false, idx));
+    });
+  }
+  if (!calcItems.length) {
+    calcItems.push(calcMakeItem('sin(x)', true, 0));
+  }
+}
+
+// Compile one item's expression; sets item.fn / item.err.
+function calcUpdateItem(item) {
+  const src = String(item.expr == null ? '' : item.expr).trim();
+  if (!src) { item.fn = null; item.err = ''; return; }
+  try {
+    item.fn = calcCompile(src);
+    item.err = '';
+  } catch (err) {
+    item.fn = null;
+    item.err = err && err.message ? err.message : 'Could not read that expression.';
+  }
+}
+
+function calcMakeItem(expr, visible, colorIndex) {
+  const item = {
+    expr: expr,
+    visible: visible !== false,
+    color: CALC_PALETTE[(colorIndex || 0) % CALC_PALETTE.length],
+    fn: null,
+    err: ''
+  };
+  calcUpdateItem(item);
+  return item;
+}
+
+// Next unused palette color, so rows stay visually distinct.
+function calcNextColor() {
+  const used = calcItems.map((it) => it.color);
+  for (const c of CALC_PALETTE) if (!used.includes(c)) return c;
+  return CALC_PALETTE[calcItems.length % CALC_PALETTE.length];
 }
 
 function calcResetView() {
@@ -3207,12 +3315,13 @@ function calcChanged() {
 
 function calcZoomAround(anchor, factor) {
   if (!calcView) return;
-  const w = calcView.x_max - calcView.x_min;
+  const win = calcWindow();
+  const w = win.x_max - win.x_min;
   const nw = w * factor;
   if (nw < 1e-6 || nw > 1e9) return;
-  const nh = (calcView.y_max - calcView.y_min) * factor;
-  const rx = (anchor.x - calcView.x_min) / w;
-  const ry = (anchor.y - calcView.y_min) / (calcView.y_max - calcView.y_min);
+  const nh = (win.y_max - win.y_min) * factor;
+  const rx = (anchor.x - win.x_min) / w;
+  const ry = (anchor.y - win.y_min) / (win.y_max - win.y_min);
   calcView.x_min = anchor.x - rx * nw;
   calcView.x_max = anchor.x + (1 - rx) * nw;
   calcView.y_min = anchor.y - ry * nh;
@@ -3220,13 +3329,28 @@ function calcZoomAround(anchor, factor) {
   calcChanged();
 }
 
+// The world window actually shown on the canvas. Equal x/y scale means the y
+// span is derived from the canvas aspect, so every pixel<->world mapping must
+// use this instead of the raw calcView.y_* values.
+function calcWindow() {
+  const canvas = $('calcGraph');
+  const cssW = (canvas && canvas.clientWidth) || 600;
+  const cssH = (canvas && canvas.clientHeight) || 480;
+  const w = calcView;
+  const spanX = w.x_max - w.x_min;
+  const spanY = spanX * cssH / cssW;          // cssH / (cssW / spanX)
+  const yMid = (w.y_min + w.y_max) / 2;
+  return { x_min: w.x_min, x_max: w.x_max, y_min: yMid - spanY / 2, y_max: yMid + spanY / 2 };
+}
+
 function calcWorldFromEvent(canvas, e) {
   const rect = canvas.getBoundingClientRect();
   const sx = e.clientX - rect.left;
   const sy = e.clientY - rect.top;
+  const win = calcWindow();
   return {
-    x: calcView.x_min + sx / rect.width * (calcView.x_max - calcView.x_min),
-    y: calcView.y_min + (rect.height - sy) / rect.height * (calcView.y_max - calcView.y_min)
+    x: win.x_min + sx / rect.width * (win.x_max - win.x_min),
+    y: win.y_min + (rect.height - sy) / rect.height * (win.y_max - win.y_min)
   };
 }
 
@@ -3248,18 +3372,27 @@ function drawCalcGraph() {
   if (!canvas || !calcView) return;
   const dpr = window.devicePixelRatio || 1;
   const cssW = canvas.clientWidth || 600;
-  const cssH = canvas.clientHeight || 360;
+  const cssH = canvas.clientHeight || 480;
   canvas.width = Math.round(cssW * dpr);
   canvas.height = Math.round(cssH * dpr);
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, cssW, cssH);
 
-  const w = calcView;
-  const xMin = w.x_min, xMax = w.x_max, yMin = w.y_min, yMax = w.y_max;
-  const spanY = yMax - yMin;
-  const px = (x) => (x - xMin) / (xMax - xMin) * cssW;
+  // White graph background (GeoGebra-like).
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, cssW, cssH);
+
+  // Equal scale on both axes: pixels-per-unit is identical for x and y, so a
+  // circle stays a circle. calcWindow() derives the y-window from the canvas
+  // aspect at the x scale; interaction handlers use the same helper.
+  const win = calcWindow();
+  const spanX = win.x_max - win.x_min;
+  const spanY = win.y_max - win.y_min;
+  const s = cssW / spanX;                 // px per unit
+  const xMin = win.x_min, xMax = win.x_max;
+  const yMin = win.y_min, yMax = win.y_max;
+  const px = (x) => (x - xMin) / spanX * cssW;
   const py = (y) => cssH - (y - yMin) / spanY * cssH;
 
   const niceStep = (range) => {
@@ -3268,11 +3401,11 @@ function drawCalcGraph() {
     const m = raw / pow;
     return (m < 1.5 ? 1 : m < 3.5 ? 2 : m < 7.5 ? 5 : 10) * pow;
   };
-  const xStep = niceStep(xMax - xMin);
+  const xStep = niceStep(spanX);
   const yStep = niceStep(spanY);
 
   ctx.lineWidth = 1;
-  ctx.strokeStyle = 'rgba(148, 163, 184, 0.10)';
+  ctx.strokeStyle = 'rgba(0, 0, 0, 0.08)';
   for (let gx = Math.ceil(xMin / xStep) * xStep; gx <= xMax; gx += xStep) {
     ctx.beginPath(); ctx.moveTo(px(gx), 0); ctx.lineTo(px(gx), cssH); ctx.stroke();
   }
@@ -3280,7 +3413,7 @@ function drawCalcGraph() {
     ctx.beginPath(); ctx.moveTo(0, py(gy)); ctx.lineTo(cssW, py(gy)); ctx.stroke();
   }
 
-  ctx.strokeStyle = 'rgba(148, 163, 184, 0.45)';
+  ctx.strokeStyle = '#111111';
   ctx.lineWidth = 1.5;
   if (yMin <= 0 && yMax >= 0) { ctx.beginPath(); ctx.moveTo(0, py(0)); ctx.lineTo(cssW, py(0)); ctx.stroke(); }
   if (xMin <= 0 && xMax >= 0) { ctx.beginPath(); ctx.moveTo(px(0), 0); ctx.lineTo(px(0), cssH); ctx.stroke(); }
@@ -3291,12 +3424,16 @@ function drawCalcGraph() {
     if (a >= 10) return String(Math.round(v * 10) / 10);
     return String(Math.round(v * 100) / 100);
   };
-  ctx.fillStyle = 'rgba(148, 163, 184, 0.85)';
+  ctx.fillStyle = '#444444';
   ctx.font = '10px sans-serif';
   ctx.textAlign = 'center';
   for (let gx = Math.ceil(xMin / xStep) * xStep; gx <= xMax; gx += xStep) {
     if (Math.abs(gx) < xStep / 2) continue;
-    ctx.fillText(fmt(gx), px(gx), Math.min(cssH - 3, Math.max(11, py(0) + 12)));
+    // Keep edge labels (e.g. -10, 10) fully inside the canvas.
+    const label = fmt(gx);
+    const tw = ctx.measureText(label).width;
+    const X = Math.min(cssW - tw / 2 - 2, Math.max(tw / 2 + 2, px(gx)));
+    ctx.fillText(label, X, Math.min(cssH - 3, Math.max(11, py(0) + 12)));
   }
   ctx.textAlign = 'left';
   for (let gy = Math.ceil(yMin / yStep) * yStep; gy <= yMax; gy += yStep) {
@@ -3304,13 +3441,14 @@ function drawCalcGraph() {
     ctx.fillText(fmt(gy), Math.min(cssW - 34, Math.max(2, px(0) + 4)), py(gy) - 3);
   }
 
-  if (calcFn) {
-    const N = Math.max(200, Math.min(1600, Math.round(cssW * 2)));
-    const pts = calcSample(calcFn, w, N);
-    // A jump taller than the visible window, or a direction flip at a pole,
-    // means an asymptote: break the stroke instead of drawing a fake vertical.
-    const jumpLimit = spanY * 4;
-    ctx.strokeStyle = '#38bdf8';
+  // One curve per visible, valid item. A broken item is skipped silently; the
+  // others keep plotting.
+  const N = Math.max(200, Math.min(1600, Math.round(cssW * 2)));
+  const jumpLimit = spanY * 4;
+  calcItems.forEach((item) => {
+    if (!item.visible || !item.fn) return;
+    const pts = calcSample(item.fn, { x_min: xMin, x_max: xMax }, N);
+    ctx.strokeStyle = item.color;
     ctx.lineWidth = 2.5;
     ctx.lineJoin = 'round';
     let started = false;
@@ -3318,6 +3456,8 @@ function drawCalcGraph() {
     for (let i = 0; i < pts.length; i++) {
       const p = pts[i];
       const ok = typeof p.y === 'number' && isFinite(p.y);
+      // A jump taller than the visible window means an asymptote: break the
+      // stroke instead of drawing a fake vertical line.
       if (!ok) { if (started) { ctx.stroke(); ctx.beginPath(); started = false; } continue; }
       const prev = i > 0 ? pts[i - 1] : null;
       const bigJump = prev && typeof prev.y === 'number' && isFinite(prev.y) && Math.abs(p.y - prev.y) > jumpLimit;
@@ -3326,16 +3466,18 @@ function drawCalcGraph() {
       if (!started) { ctx.moveTo(X, Y); started = true; } else ctx.lineTo(X, Y);
     }
     if (started) ctx.stroke();
-  }
+  });
 
-  if (calcHover && calcFn) {
+  // Hover readout uses the first visible, plottable function.
+  const hoverItem = calcItems.find((it) => it.visible && it.fn);
+  if (calcHover && hoverItem) {
     let hy;
-    try { hy = calcFn(calcHover.x); } catch (e) { hy = NaN; }
+    try { hy = hoverItem.fn(calcHover.x); } catch (e) { hy = NaN; }
     if (typeof hy === 'number' && isFinite(hy)) {
       const X = px(calcHover.x), Y = py(hy);
       ctx.save();
       ctx.setLineDash([4, 4]);
-      ctx.strokeStyle = 'rgba(56, 189, 248, 0.45)';
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.25)';
       ctx.lineWidth = 1;
       ctx.beginPath(); ctx.moveTo(X, 0); ctx.lineTo(X, cssH); ctx.stroke();
       ctx.beginPath(); ctx.moveTo(0, Y); ctx.lineTo(cssW, Y); ctx.stroke();
@@ -3343,8 +3485,8 @@ function drawCalcGraph() {
       if (Y > -20 && Y < cssH + 20) {
         ctx.beginPath();
         ctx.arc(X, Y, 4.5, 0, Math.PI * 2);
-        ctx.fillStyle = '#38bdf8'; ctx.fill();
-        ctx.strokeStyle = '#0a1120'; ctx.lineWidth = 1.5; ctx.stroke();
+        ctx.fillStyle = hoverItem.color; ctx.fill();
+        ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.5; ctx.stroke();
       }
       const label = '(' + fmt(calcHover.x) + ', ' + fmt(hy) + ')';
       ctx.font = '11px sans-serif';
@@ -3352,51 +3494,117 @@ function drawCalcGraph() {
       let lx = X + 10, ly = Y - 22;
       if (lx + tw + 12 > cssW) lx = X - tw - 22;
       if (ly < 4) ly = Y + 12;
-      ctx.fillStyle = 'rgba(10, 17, 32, 0.9)';
-      ctx.strokeStyle = 'rgba(56, 189, 248, 0.5)';
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
+      ctx.strokeStyle = hoverItem.color;
       ctx.lineWidth = 1;
       ctx.beginPath();
       if (ctx.roundRect) ctx.roundRect(lx - 6, ly - 11, tw + 12, 18, 5);
       else ctx.rect(lx - 6, ly - 11, tw + 12, 18);
       ctx.fill(); ctx.stroke();
-      ctx.fillStyle = '#7dd3fc';
+      ctx.fillStyle = '#111111';
       ctx.textAlign = 'left';
       ctx.fillText(label, lx, ly + 3);
     }
   }
 
-  ctx.fillStyle = 'rgba(148, 163, 184, 0.55)';
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.35)';
   ctx.font = '9px sans-serif';
   ctx.textAlign = 'right';
   ctx.fillText('scroll: zoom · drag: pan · double-click: reset', cssW - 6, cssH - 6);
 }
 
-function calcPlot(fromInput) {
-  const input = $('calcExpr');
-  const src = input ? input.value : '';
-  try {
-    calcFn = calcCompile(src);
-    calcExprText = src.trim();
-    calcHideError();
-  } catch (err) {
-    calcFn = null;
-    calcExprText = '';
-    calcShowError(err && err.message ? err.message : 'Could not read that expression.');
-  }
-  calcResetView();
-  drawCalcGraph();
-  if (fromInput && input) input.select();
+// ---- Expression list (one row per function) ----
+function calcRenderList() {
+  const box = $('calcExprs');
+  if (!box) return;
+  box.innerHTML = '';
+  calcItems.forEach((item, idx) => {
+    const row = document.createElement('div');
+    row.className = 'calc-row' + (item.visible ? '' : ' off') + (item.err ? ' has-err' : '');
+
+    const swatch = document.createElement('button');
+    swatch.type = 'button';
+    swatch.className = 'calc-row-color';
+    swatch.style.color = item.color;
+    swatch.title = item.visible ? 'Hide this function' : 'Show this function';
+    swatch.addEventListener('click', () => {
+      item.visible = !item.visible;
+      calcSaveList();
+      calcRenderList();
+      drawCalcGraph();
+    });
+
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'calc-row-input';
+    input.value = item.expr;
+    input.placeholder = idx === 0 ? 'e.g. x^2 - 4, sin(x)' : 'f(x) =';
+    input.autocomplete = 'off';
+    input.spellcheck = false;
+    let errEl = null;
+    const applyExpr = () => {
+      item.expr = input.value;
+      calcUpdateItem(item);
+      // Error shows under this row only; other curves keep plotting.
+      if (item.err) {
+        row.classList.add('has-err');
+        if (!errEl) {
+          errEl = document.createElement('div');
+          errEl.className = 'calc-row-err';
+          row.appendChild(errEl);
+        }
+        errEl.textContent = item.err;
+      } else {
+        row.classList.remove('has-err');
+        if (errEl) { errEl.remove(); errEl = null; }
+      }
+      calcSaveList();
+      drawCalcGraph();
+    };
+    input.addEventListener('input', applyExpr);
+    input.addEventListener('keydown', (e) => {
+      // Keep page-level shortcuts (N/H/E/R, Enter) from firing while typing.
+      e.stopPropagation();
+      if (e.key === 'Enter') { e.preventDefault(); calcAddItem(); }
+    });
+
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'calc-row-del';
+    del.textContent = '✕';
+    del.title = 'Delete this function';
+    del.addEventListener('click', () => calcRemoveItem(idx));
+
+    row.appendChild(swatch);
+    row.appendChild(input);
+    row.appendChild(del);
+    if (item.err) {
+      errEl = document.createElement('div');
+      errEl.className = 'calc-row-err';
+      errEl.textContent = item.err;
+      row.appendChild(errEl);
+    }
+    box.appendChild(row);
+  });
 }
 
-function calcClear() {
-  const input = $('calcExpr');
-  if (input) input.value = '';
-  calcFn = null;
-  calcExprText = '';
-  calcHideError();
-  calcResetView();
+function calcAddItem(expr) {
+  const item = calcMakeItem(expr || '', true, calcItems.length);
+  item.color = calcNextColor();
+  calcItems.push(item);
+  calcSaveList();
+  calcRenderList();
   drawCalcGraph();
-  if (input) input.focus();
+  const inputs = document.querySelectorAll('#calcExprs .calc-row-input');
+  const last = inputs[inputs.length - 1];
+  if (last) last.focus();
+}
+
+function calcRemoveItem(idx) {
+  calcItems.splice(idx, 1);
+  calcSaveList();
+  calcRenderList();
+  drawCalcGraph();
 }
 
 const CALC_PRESETS = [
@@ -3417,11 +3625,7 @@ function calcRenderPresets() {
     b.type = 'button';
     b.className = 'bubble';
     b.textContent = expr;
-    b.addEventListener('click', () => {
-      const input = $('calcExpr');
-      if (input) input.value = expr;
-      calcPlot(false);
-    });
+    b.addEventListener('click', () => { calcAddItem(expr); });
     box.appendChild(b);
   });
 }
@@ -3434,8 +3638,9 @@ function attachCalcInteraction() {
     if (!calcView) return;
     if (calcDrag) {
       const rect = canvas.getBoundingClientRect();
+      const win = calcWindow();
       const dx = (e.clientX - calcDrag.startX) / rect.width * (calcDrag.view.x_max - calcDrag.view.x_min);
-      const dy = (e.clientY - calcDrag.startY) / rect.height * (calcDrag.view.y_max - calcDrag.view.y_min);
+      const dy = (e.clientY - calcDrag.startY) / rect.height * (win.y_max - win.y_min);
       calcView.x_min = calcDrag.view.x_min - dx;
       calcView.x_max = calcDrag.view.x_max - dx;
       calcView.y_min = calcDrag.view.y_min + dy;
@@ -3472,9 +3677,10 @@ function attachCalcInteraction() {
   let calcTouch = null;
   const touchWorld = (t) => {
     const rect = canvas.getBoundingClientRect();
+    const win = calcWindow();
     return {
-      x: calcView.x_min + (t.clientX - rect.left) / rect.width * (calcView.x_max - calcView.x_min),
-      y: calcView.y_min + (rect.height - (t.clientY - rect.top)) / rect.height * (calcView.y_max - calcView.y_min)
+      x: win.x_min + (t.clientX - rect.left) / rect.width * (win.x_max - win.x_min),
+      y: win.y_min + (rect.height - (t.clientY - rect.top)) / rect.height * (win.y_max - win.y_min)
     };
   };
   canvas.addEventListener('touchstart', (e) => {
@@ -3496,7 +3702,7 @@ function attachCalcInteraction() {
       const t = e.touches[0];
       const rect = canvas.getBoundingClientRect();
       const dx = (t.clientX - calcTouch.startX) / rect.width * (calcTouch.view.x_max - calcTouch.view.x_min);
-      const dy = (t.clientY - calcTouch.startY) / rect.height * (calcTouch.view.y_max - calcTouch.view.y_min);
+      const dy = (t.clientY - calcTouch.startY) / rect.height * (calcWindow().y_max - calcWindow().y_min);
       calcView.x_min = calcTouch.view.x_min - dx;
       calcView.x_max = calcTouch.view.x_max - dx;
       calcView.y_min = calcTouch.view.y_min + dy;
@@ -3513,9 +3719,10 @@ function attachCalcInteraction() {
 
   canvas.addEventListener('keydown', (e) => {
     if (!calcView) return;
-    const stepX = (calcView.x_max - calcView.x_min) * 0.1;
-    const stepY = (calcView.y_max - calcView.y_min) * 0.1;
-    const center = { x: (calcView.x_min + calcView.x_max) / 2, y: (calcView.y_min + calcView.y_max) / 2 };
+    const win = calcWindow();
+    const stepX = (win.x_max - win.x_min) * 0.1;
+    const stepY = (win.y_max - win.y_min) * 0.1;
+    const center = { x: (win.x_min + win.x_max) / 2, y: (win.y_min + win.y_max) / 2 };
     switch (e.key) {
       case '+': case '=': calcZoomAround(center, 1 / 1.25); e.preventDefault(); break;
       case '-': case '_': calcZoomAround(center, 1.25); e.preventDefault(); break;
@@ -3535,21 +3742,11 @@ function attachCalcInteraction() {
   calcResetView();
   attachCalcInteraction();
 
-  const plotBtn = $('calcPlotBtn'), clearBtn = $('calcClearBtn');
-  const input = $('calcExpr');
-  if (plotBtn) plotBtn.addEventListener('click', () => calcPlot(true));
-  if (clearBtn) clearBtn.addEventListener('click', calcClear);
-  if (input) {
-    // Enter plots; stopPropagation keeps the page-level Enter/letter shortcuts
-    // (next question, hint, explain, review) from firing while typing.
-    input.addEventListener('keydown', (e) => {
-      e.stopPropagation();
-      if (e.key === 'Enter') { e.preventDefault(); calcPlot(true); }
-    });
-  }
+  const addBtn = $('calcAddBtn');
+  if (addBtn) addBtn.addEventListener('click', () => calcAddItem());
 
   const zin = $('calcZoomInBtn'), zout = $('calcZoomOutBtn'), zreset = $('calcResetBtn');
-  const center = () => ({ x: (calcView.x_min + calcView.x_max) / 2, y: (calcView.y_min + calcView.y_max) / 2 });
+  const center = () => { const win = calcWindow(); return { x: (win.x_min + win.x_max) / 2, y: (win.y_min + win.y_max) / 2 }; };
   if (zin) zin.addEventListener('click', () => { calcZoomAround(center(), 1 / 1.25); const c = $('calcGraph'); if (c) c.focus(); });
   if (zout) zout.addEventListener('click', () => { calcZoomAround(center(), 1.25); const c = $('calcGraph'); if (c) c.focus(); });
   if (zreset) zreset.addEventListener('click', () => { calcResetView(); calcChanged(); const c = $('calcGraph'); if (c) c.focus(); });
@@ -3563,8 +3760,8 @@ function attachCalcInteraction() {
 
   window.addEventListener('resize', () => drawCalcGraph());
 
-  // Plot the default expression once layout has settled so the canvas has a width.
-  requestAnimationFrame(() => { calcPlot(false); });
+  // Restore the saved function list once layout has settled so the canvas has a width.
+  requestAnimationFrame(() => { calcLoadList(); calcRenderList(); drawCalcGraph(); });
 })();
 
 </script>
