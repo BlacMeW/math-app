@@ -3,7 +3,7 @@
 //! Uses sqlx with the bundled SQLite so no system C library is required.
 //! A single table `attempts` stores every graded question.
 
-use crate::generator::Difficulty;
+use crate::generator::{Difficulty, Topic};
 use serde::Serialize;
 
 #[derive(Clone)]
@@ -129,6 +129,35 @@ impl Db {
                 box INTEGER NOT NULL,
                 due TEXT NOT NULL,
                 UNIQUE (prompt, answer)
+            )",
+        )
+        .execute(&pool)
+        .await?;
+
+        // Exam mode: one row per exam, one per question (lazy-generated).
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS exams (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                count INTEGER NOT NULL,
+                minutes INTEGER NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                ends_at TEXT NOT NULL,
+                next_difficulty TEXT NOT NULL DEFAULT 'medium'
+            )",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS exam_questions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                exam_id INTEGER NOT NULL REFERENCES exams(id),
+                idx INTEGER NOT NULL,
+                topic TEXT NOT NULL,
+                difficulty TEXT,
+                prompt TEXT,
+                answer INTEGER,
+                given INTEGER,
+                correct INTEGER
             )",
         )
         .execute(&pool)
@@ -406,6 +435,365 @@ impl Db {
             history,
         })
     }
+
+    // ---------- Exam mode ----------
+
+    /// Create an exam: one question row per index, topics round-robin in the
+    /// given order. Questions are generated lazily (difficulty is adaptive).
+    /// `ends_at` is computed by SQL so the server clock decides the deadline.
+    pub async fn create_exam(
+        &self,
+        topics: &[String],
+        count: i64,
+        minutes: i64,
+    ) -> Result<i64, sqlx::Error> {
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO exams (count, minutes, ends_at)
+             VALUES (?, ?, datetime('now', '+' || ? || ' minutes'))
+             RETURNING id",
+        )
+        .bind(count)
+        .bind(minutes)
+        .bind(minutes)
+        .fetch_one(&self.0)
+        .await?;
+        for idx in 0..count {
+            sqlx::query(
+                "INSERT INTO exam_questions (exam_id, idx, topic) VALUES (?, ?, ?)",
+            )
+            .bind(id)
+            .bind(idx)
+            .bind(&topics[(idx as usize) % topics.len()])
+            .execute(&self.0)
+            .await?;
+        }
+        Ok(id)
+    }
+
+    /// (count, ends_at, next_difficulty) for an exam; None if the exam is unknown.
+    pub async fn exam_row(&self, id: i64) -> Result<Option<(i64, String, String)>, sqlx::Error> {
+        let row = sqlx::query_as::<_, (i64, String, String)>(
+            "SELECT count, ends_at, next_difficulty FROM exams WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.0)
+        .await?;
+        Ok(row)
+    }
+
+    /// Whether the exam's time is up (server clock decides).
+    pub async fn exam_expired(&self, id: i64) -> Result<bool, sqlx::Error> {
+        let expired: Option<bool> = sqlx::query_scalar(
+            "SELECT datetime('now') > ends_at FROM exams WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.0)
+        .await?;
+        Ok(expired.unwrap_or(false))
+    }
+
+    /// The current unanswered question. If not yet generated, it is created
+    /// now with the exam's adaptive difficulty. Never exposes the answer.
+    pub async fn current_question(&self, exam_id: i64) -> Result<Option<ExamQ>, sqlx::Error> {
+        let row: Option<(i64, String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT idx, topic, difficulty, prompt FROM exam_questions
+             WHERE exam_id = ? AND correct IS NULL ORDER BY idx LIMIT 1",
+        )
+        .bind(exam_id)
+        .fetch_optional(&self.0)
+        .await?;
+        let (idx, topic, difficulty, prompt) = match row {
+            Some(r) => r,
+            None => return Ok(None),
+        };
+        let prompt = match (prompt, difficulty) {
+            (Some(p), Some(d)) => (d, p),
+            _ => {
+                let next = match self.exam_row(exam_id).await {
+                    Ok(Some((_, _, nd))) => nd,
+                    _ => "medium".to_string(),
+                };
+                let d = Difficulty::parse(&next).unwrap_or(Difficulty::Medium);
+                let t = Topic::parse(&topic).unwrap_or(Topic::Algebra);
+                let (q, _steps) = crate::rule_based_question_with_params(t, d);
+                sqlx::query(
+                    "UPDATE exam_questions SET difficulty = ?, prompt = ?, answer = ?
+                     WHERE exam_id = ? AND idx = ?",
+                )
+                .bind(d_str(q.difficulty))
+                .bind(&q.prompt)
+                .bind(q.answer)
+                .bind(exam_id)
+                .bind(idx)
+                .execute(&self.0)
+                .await?;
+                (d_str(q.difficulty).to_string(), q.prompt)
+            }
+        };
+        Ok(Some(ExamQ {
+            idx,
+            topic,
+            difficulty: prompt.0,
+            prompt: prompt.1,
+        }))
+    }
+
+    /// Grade an answer. Outcomes: exam unknown → Ok(None); already answered,
+    /// not the current question → Ok(Some(Conflict)); otherwise graded.
+    /// The caller must check expiry first (expired answers must be refused).
+    pub async fn answer_question(
+        &self,
+        exam_id: i64,
+        idx: i64,
+        given: i64,
+    ) -> Result<Option<AnswerOutcome>, sqlx::Error> {
+        // Exam must exist.
+        if self.exam_row(exam_id).await?.is_none() {
+            return Ok(None);
+        }
+        // Current unanswered index.
+        let current: Option<i64> = sqlx::query_scalar(
+            "SELECT idx FROM exam_questions WHERE exam_id = ? AND correct IS NULL
+             ORDER BY idx LIMIT 1",
+        )
+        .bind(exam_id)
+        .fetch_optional(&self.0)
+        .await?;
+        match current {
+            None => return Ok(Some(AnswerOutcome::Conflict)),
+            Some(cur) if cur != idx => return Ok(Some(AnswerOutcome::Conflict)),
+            Some(_) => {}
+        }
+        // Grade against the stored answer.
+        let row: Option<(i64, String, String, String)> = sqlx::query_as(
+            "SELECT answer, topic, difficulty, prompt FROM exam_questions
+             WHERE exam_id = ? AND idx = ?",
+        )
+        .bind(exam_id)
+        .bind(idx)
+        .fetch_optional(&self.0)
+        .await?;
+        let (answer, topic, difficulty, prompt) = row.unwrap();
+        let correct = given == answer;
+
+        // Adaptive difficulty: correct steps up, wrong steps down, clamped.
+        let (_, _, _prev) = self.exam_row(exam_id).await?.unwrap();
+        let cur = Difficulty::parse(&difficulty).unwrap_or(Difficulty::Medium);
+        let next = if correct {
+            match cur {
+                Difficulty::Easy => Difficulty::Medium,
+                Difficulty::Medium => Difficulty::Hard,
+                Difficulty::Hard => Difficulty::Hard,
+            }
+        } else {
+            match cur {
+                Difficulty::Easy => Difficulty::Easy,
+                Difficulty::Medium => Difficulty::Easy,
+                Difficulty::Hard => Difficulty::Medium,
+            }
+        };
+        sqlx::query("UPDATE exams SET next_difficulty = ? WHERE id = ?")
+            .bind(d_str(next))
+            .bind(exam_id)
+            .execute(&self.0)
+            .await?;
+        sqlx::query(
+            "UPDATE exam_questions SET given = ?, correct = ? WHERE exam_id = ? AND idx = ?",
+        )
+        .bind(given)
+        .bind(i64::from(correct))
+        .bind(exam_id)
+        .bind(idx)
+        .execute(&self.0)
+        .await?;
+
+        // Done when nothing is left unanswered.
+        let remaining: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM exam_questions WHERE exam_id = ? AND correct IS NULL",
+        )
+        .bind(exam_id)
+        .fetch_one(&self.0)
+        .await?;
+        Ok(Some(AnswerOutcome::Graded(ExamGrade {
+            correct,
+            done: remaining == 0,
+            topic,
+            difficulty,
+            prompt,
+            answer,
+        })))
+    }
+
+    /// Mark every unanswered question wrong (time is up).
+    pub async fn finish_unanswered(&self, exam_id: i64) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE exam_questions SET correct = 0
+             WHERE exam_id = ? AND correct IS NULL",
+        )
+        .bind(exam_id)
+        .execute(&self.0)
+        .await?;
+        Ok(())
+    }
+
+    /// Report for a finished exam; Running while unanswered remain and time
+    /// has not expired.
+    pub async fn exam_report(&self, exam_id: i64) -> Result<ExamReportOutcome, sqlx::Error> {
+        let rows: Vec<ExamItemRow> = sqlx::query_as(
+            "SELECT idx, topic, prompt, given, answer, correct FROM exam_questions
+             WHERE exam_id = ? ORDER BY idx",
+        )
+        .bind(exam_id)
+        .fetch_all(&self.0)
+        .await?;
+        if rows.is_empty() {
+            return Ok(ExamReportOutcome::NotFound);
+        }
+        let unanswered = rows.iter().filter(|r| r.correct.is_none()).count();
+        let running = unanswered > 0 && !self.exam_expired(exam_id).await?;
+        if running {
+            return Ok(ExamReportOutcome::Running);
+        }
+        let total = rows.len() as u64;
+        let answered = rows.iter().filter(|r| r.given.is_some()).count() as u64;
+        let correct = rows
+            .iter()
+            .filter(|r| r.correct == Some(1))
+            .count() as u64;
+        let mut by_topic: Vec<TopicStat> = Vec::new();
+        for r in &rows {
+            match by_topic.iter_mut().find(|t| t.topic == r.topic) {
+                Some(t) => {
+                    t.total += 1;
+                    t.correct += u64::from(r.correct == Some(1));
+                }
+                None => by_topic.push(TopicStat {
+                    topic: r.topic.clone(),
+                    total: 1,
+                    correct: u64::from(r.correct == Some(1)),
+                }),
+            }
+        }
+        let items = rows
+            .into_iter()
+            .map(|r| ExamItem {
+                idx: r.idx,
+                topic: r.topic,
+                prompt: r.prompt,
+                given: r.given,
+                answer: r.answer,
+                correct: r.correct.map(|c| c != 0),
+            })
+            .collect();
+        Ok(ExamReportOutcome::Over(ExamReport {
+            total,
+            answered,
+            correct,
+            score_pct: pct(correct, total),
+            by_topic,
+            items,
+        }))
+    }
+
+    /// Last 10 finished exams, newest first.
+    pub async fn recent_exams(&self) -> Result<Vec<ExamSummary>, sqlx::Error> {
+        let rows = sqlx::query_as::<_, ExamSummary>(
+            "SELECT e.id, e.count, e.created_at, e.ends_at,
+                    (SELECT COUNT(*) FROM exam_questions q
+                     WHERE q.exam_id = e.id AND q.correct = 1) AS correct,
+                    (SELECT COUNT(*) FROM exam_questions q WHERE q.exam_id = e.id) AS total
+             FROM exams e
+             WHERE (NOT EXISTS (
+                       SELECT 1 FROM exam_questions q
+                       WHERE q.exam_id = e.id AND q.correct IS NULL))
+                OR e.ends_at <= datetime('now')
+             ORDER BY e.id DESC LIMIT 10",
+        )
+        .fetch_all(&self.0)
+        .await?;
+        Ok(rows)
+    }
+}
+
+/// A generated exam question without the answer.
+#[derive(Debug, Serialize)]
+pub struct ExamQ {
+    pub idx: i64,
+    pub topic: String,
+    pub difficulty: String,
+    pub prompt: String,
+}
+
+/// Result of grading one exam answer.
+pub struct ExamGrade {
+    pub correct: bool,
+    pub done: bool,
+    pub topic: String,
+    pub difficulty: String,
+    pub prompt: String,
+    pub answer: i64,
+}
+
+/// Outcome of [Db::answer_question] for an existing exam.
+pub enum AnswerOutcome {
+    /// Index already answered or not the current question → 409.
+    Conflict,
+    Graded(ExamGrade),
+}
+
+#[derive(sqlx::FromRow)]
+struct ExamItemRow {
+    idx: i64,
+    topic: String,
+    prompt: Option<String>,
+    given: Option<i64>,
+    answer: Option<i64>,
+    correct: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ExamItem {
+    pub idx: i64,
+    pub topic: String,
+    pub prompt: Option<String>,
+    pub given: Option<i64>,
+    pub answer: Option<i64>,
+    pub correct: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TopicStat {
+    pub topic: String,
+    pub total: u64,
+    pub correct: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ExamReport {
+    pub total: u64,
+    pub answered: u64,
+    pub correct: u64,
+    pub score_pct: f64,
+    pub by_topic: Vec<TopicStat>,
+    pub items: Vec<ExamItem>,
+}
+
+pub enum ExamReportOutcome {
+    /// Unknown exam id → 404.
+    NotFound,
+    /// Unanswered remain and time not up → 409.
+    Running,
+    Over(ExamReport),
+}
+
+#[derive(sqlx::FromRow, Debug, Serialize)]
+pub struct ExamSummary {
+    pub id: i64,
+    pub count: i64,
+    pub created_at: String,
+    pub ends_at: String,
+    pub correct: i64,
+    pub total: i64,
 }
 
 fn pct(correct: u64, total: u64) -> f64 {

@@ -355,13 +355,14 @@
       </ol>
     </div>
 
-    <div class="card">
+    <div class="card" id="practice">
       <div class="section-header" id="practiceHeader">Practice &amp; Problem Solving</div>
       <div class="difficulty">
         <button data-d="easy" class="active">Easy</button>
         <button data-d="medium">Medium</button>
         <button data-d="hard">Hard</button>
         <button class="ghost" id="reviewBtn" disabled>Review mistakes</button>
+        <button class="ghost" id="examBtn">🎓 Start exam</button>
       </div>
       <div class="equation" id="equation">Press Check answer to start</div>
       <div class="thinking" id="thinking" style="display:none">
@@ -381,6 +382,60 @@
       </div>
       <div class="hint" id="hint"></div>
       <div class="explanation" id="explanation"></div>
+    </div>
+
+    <div class="card" id="examSetup" style="display:none">
+      <div class="section-header">🎓 Exam mode</div>
+      <div style="font-size:.85rem;color:var(--muted);margin-bottom:10px">Pick topics, the number of questions and the time limit. No hints, no feedback — like the real thing.</div>
+      <div id="examTopics" style="display:flex;flex-wrap:wrap;gap:8px 16px;margin-bottom:14px"></div>
+      <div class="row" style="display:flex;gap:16px;align-items:flex-end;margin-bottom:14px">
+        <label style="flex:1">Questions (5–20)
+          <input type="number" id="examCount" min="5" max="20" value="5">
+        </label>
+        <label style="flex:1">Minutes (1–60)
+          <input type="number" id="examMinutes" min="1" max="60" value="10">
+        </label>
+      </div>
+      <div class="actions">
+        <button class="ghost" id="examSetupBack">Back</button>
+        <button class="primary" id="examStartBtn">Start exam</button>
+      </div>
+    </div>
+
+    <div class="card" id="examRun" style="display:none">
+      <div class="section-header">🎓 Exam <span id="examProgress" style="color:var(--accent)"></span></div>
+      <div class="badge-pill" id="examClock" style="display:inline-block;font-size:1rem">--:--</div>
+      <div class="equation" id="examPrompt"></div>
+      <input type="number" id="examAnswer" placeholder="Type your answer (press Enter)" inputmode="numeric" autocomplete="off">
+      <div class="actions">
+        <button class="primary" id="examSubmitBtn">Submit answer</button>
+      </div>
+      <div class="kbd-hint">Answers are not checked until the exam ends. Good luck! 🍀</div>
+    </div>
+
+    <div class="card" id="examReport" style="display:none">
+      <div class="section-header">🎓 Exam report</div>
+      <div class="stats-row" style="margin-bottom:16px">
+        <div class="stat s-white"><div class="num" id="reportScore">0/0</div><div class="label">Correct</div></div>
+        <div class="stat s-green"><div class="num" id="reportPct">0%</div><div class="label">Score</div></div>
+      </div>
+      <table>
+        <thead><tr><th>Topic</th><th>Correct</th><th>Total</th></tr></thead>
+        <tbody id="reportByTopic"></tbody>
+      </table>
+      <div style="height:16px"></div>
+      <table>
+        <thead><tr><th>#</th><th>Question</th><th>Topic</th><th>Your answer</th><th>Correct answer</th><th>Result</th></tr></thead>
+        <tbody id="reportItems"></tbody>
+      </table>
+      <div class="actions" style="margin-top:14px">
+        <button class="primary" id="reportBackBtn">← Back to practice</button>
+      </div>
+    </div>
+
+    <div class="card" id="examList" style="display:none">
+      <div class="section-header">🗂 Past exams</div>
+      <div id="examListRows"></div>
     </div>
 
     <div class="visual" id="visual" style="display:none">
@@ -549,6 +604,11 @@ let redrawBusy = false;
 let originalVisual = null;
 let reviewMode = false;   // true while a spaced-repetition card is on screen
 let reviewCard = null;    // {id, topic, difficulty, prompt} of the current review card
+let examMode = false;     // true while an exam setup/run/report view is active
+let exam = null;          // {id, count, ends_at} of the active exam
+let examQ = null;         // current exam question from the API
+let examTimer = null;     // setInterval handle for the countdown
+let examAnswered = 0;     // questions answered so far in the running exam
 
 // ---- Interactive canvas plotting ----
 // Vanilla-JS canvas plot with hover crosshair + coordinate readout, wheel zoom,
@@ -1079,6 +1139,7 @@ document.addEventListener('keydown', (e) => {
   const t = e.target.tagName;
   if (t === 'INPUT' || t === 'TEXTAREA' || e.target.id === 'graph') return;
   if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (typeof examMode !== 'undefined' && examMode) return; // no practice/review shortcuts during an exam
   if (e.key === '[' || e.key === ']') {
     const btns = Array.from(document.querySelectorAll('#topicRow button'));
     const idx = btns.findIndex(b => b.classList.contains('active'));
@@ -1701,6 +1762,246 @@ nextQuestion();
 checkModelStatus();
 refreshReview();
 fetch('/api/stats').then(r => r.json()).then(renderStats).catch(() => {});
+
+// ============================ Exam mode ============================
+const EXAM_TOPICS = [
+  ['algebra','Algebra'],['derivatives','Derivatives'],['limits','Limits'],
+  ['integrals','Integrals'],['linear_algebra','Linear algebra'],['vectors','Vectors'],
+  ['sequences','Sequences'],['optimization','Optimization'],['probability','Probability'],
+  ['systems','Systems'],['trig','Trig'],['polynomials','Polynomials']
+];
+
+function buildExamTopics(){
+  const box = $('examTopics');
+  box.innerHTML = EXAM_TOPICS.map(([v,l]) =>
+    `<label style="display:flex;gap:6px;align-items:center;font-size:.9rem">
+       <input type="checkbox" value="${v}" class="examTopicCb"> ${l}
+     </label>`).join('');
+}
+
+function examShowCard(id){
+  ['practice','examSetup','examRun','examReport','examList'].forEach(c=>{
+    const el = $(c === 'practice' ? 'practice' : c);
+    if (el) el.style.display = (c === id) ? '' : 'none';
+  });
+}
+
+function applyExamChrome(){
+  const lock = examMode;
+  const hide = exam && exam.run !== false && exam.timer !== null; // exam actually running
+  const inExam = examMode;
+  ['reviewBtn','hintBtn','explainBtn','submitBtn'].forEach(id=>{
+    const b = $(id); if (!b) return;
+    if (inExam && !examChromeApplied) b.dataset.preDisabled = b.disabled ? '1' : '0';
+    b.disabled = inExam ? true : b.dataset.preDisabled === '1';
+    if (!inExam) delete b.dataset.preDisabled;
+  });
+  const ex = $('examBtn'); if (ex) ex.disabled = inExam;
+  document.querySelectorAll('.difficulty button[data-d]').forEach(b=>{ b.disabled = inExam; });
+  const kbd = document.querySelector('.kbd-hint');
+  if (inExam) { examModePrevDisplay = examModePrevDisplay ?? kbd.style.display; kbd.style.display='none'; }
+  else if (kbd) { kbd.style.display = examModePrevDisplay ?? ''; examModePrevDisplay = null; }
+  examChromeApplied = inExam;
+  void lock; void hide;
+}
+let examModePrevDisplay = null;
+let examChromeApplied = false;
+
+function enterExamSetup(){
+  examMode = true;
+  examShowCard('examSetup');
+  applyExamChrome();
+}
+
+function leaveExamToPractice(){
+  examMode = false;
+  examShowCard('practice');
+  applyExamChrome();
+}
+
+function startExamClock(){
+  stopExamClock();
+  const ends = new Date(exam.ends_at.replace(' ', 'T') + 'Z');
+  const tick = ()=>{
+    const ms = ends.getTime() - Date.now();
+    if (ms <= 0) {
+      $('examClock').textContent = '00:00';
+      stopExamClock();
+      examFinishFetchReport();
+      return;
+    }
+    const s = Math.floor(ms/1000);
+    const mm = String(Math.floor(s/60)).padStart(2,'0');
+    const ss = String(s%60).padStart(2,'0');
+    $('examClock').textContent = `${mm}:${ss}`;
+  };
+  tick();
+  examTimer = setInterval(tick, 1000);
+}
+function stopExamClock(){ if (examTimer) { clearInterval(examTimer); examTimer = null; } }
+
+async function examApi(path, opts){
+  const res = await fetch(path, opts);
+  let body = null;
+  try { body = await res.json(); } catch(e) {}
+  return { status: res.status, body };
+}
+
+async function startExam(){
+  const topics = [...document.querySelectorAll('.examTopicCb:checked')].map(c=>c.value);
+  const count = parseInt($('examCount').value, 10);
+  const minutes = parseInt($('examMinutes').value, 10);
+  const { status, body } = await examApi('/api/exam', {
+    method:'POST', headers:{'content-type':'application/json'},
+    body: JSON.stringify({ topics, count, minutes })
+  });
+  if (status !== 200) {
+    alert((body && (body.error || body.message)) || 'Could not start the exam');
+    return;
+  }
+  exam = { id: body.id, count: body.count, ends_at: body.ends_at };
+  examAnswered = 0;
+  localStorage.setItem('activeExam', JSON.stringify(exam));
+  await enterExamRunning();
+}
+
+async function enterExamRunning(){
+  examMode = true;
+  examShowCard('examRun');
+  applyExamChrome();
+  await examFetchQuestion();
+  startExamClock();
+}
+
+async function examFetchQuestion(){
+  const { status, body } = await examApi(`/api/exam/${exam.id}/question`);
+  if (status === 200) {
+    examQ = body;
+    $('examProgress').textContent = `Question ${body.index + 1} of ${exam.count}`;
+    await setMath($('examPrompt'), body.prompt);
+    $('examAnswer').value = '';
+    $('examAnswer').focus();
+  } else if (status === 409) {
+    examFinishFetchReport();
+  } else {
+    clearActiveExam();
+    leaveExamToPractice();
+  }
+}
+
+async function examSubmitAnswer(){
+  if (!examQ) return;
+  const val = parseFloat($('examAnswer').value);
+  if (isNaN(val)) return;
+  $('examSubmitBtn').disabled = true;
+  const { status, body } = await examApi(`/api/exam/${exam.id}/answer`, {
+    method:'POST', headers:{'content-type':'application/json'},
+    body: JSON.stringify({ index: examQ.index, answer: val })
+  });
+  $('examSubmitBtn').disabled = false;
+  if (status === 200) {
+    examAnswered += 1;
+    if (body.done) { examFinishFetchReport(); return; }
+    await examFetchQuestion();
+  } else if (status === 409) {
+    examFinishFetchReport();
+  } else {
+    clearActiveExam();
+    leaveExamToPractice();
+  }
+}
+
+function clearActiveExam(){ localStorage.removeItem('activeExam'); }
+
+function examFinishFetchReport(){
+  stopExamClock();
+  openExamReport(exam.id);
+}
+
+async function openExamReport(examId){
+  const { status, body } = await examApi(`/api/exam/${examId}/report`);
+  if (status !== 200) { clearActiveExam(); leaveExamToPractice(); return; }
+  clearActiveExam();
+  exam = null; examQ = null; examAnswered = 0;
+  examMode = true;
+  examShowCard('examReport');
+  applyExamChrome();
+  $('reportScore').textContent = `${body.correct}/${body.total}`;
+  $('reportPct').textContent = `${Math.round(body.score_pct)}%`;
+  $('reportByTopic').innerHTML = (body.by_topic || []).map(t =>
+    `<tr><td>${t.topic}</td><td>${t.correct}</td><td>${t.total}</td></tr>`).join('');
+  const rows = [];
+  for (const it of (body.items || [])) {
+    const given = (it.given === null || it.given === undefined) ? '—' : String(it.given);
+    const asked = it.prompt !== null && it.prompt !== undefined;
+    const answerText = (it.answer === null || it.answer === undefined) ? '—' : String(it.answer);
+    const cls = it.correct ? 'color:var(--good,#2e7d32)' : 'color:var(--bad,#c62828)';
+    rows.push(
+      `<tr>
+        <td>${it.idx + 1}</td>
+        ${asked ? `<td class="math-cell" data-prompt="${it.prompt.replace(/"/g,'&quot;')}"></td>`
+               : '<td style="color:var(--muted)">Not asked</td>'}
+        <td>${it.topic}</td>
+        <td>${given}</td>
+        <td>${answerText}</td>
+        <td style="${cls}">${it.correct ? '✔' : '✘'}</td>
+      </tr>`);
+  }
+  $('reportItems').innerHTML = rows.join('');
+  for (const cell of $('reportItems').querySelectorAll('[data-prompt]')) {
+    await setMath(cell, cell.dataset.prompt);
+  }
+  loadPastExams();
+}
+
+async function loadPastExams(){
+  const { status, body } = await examApi('/api/exams');
+  const card = $('examList');
+  if (status !== 200 || !Array.isArray(body) || body.length === 0) { card.style.display='none'; return; }
+  $('examListRows').innerHTML = body.map(e =>
+    `<div class="row" style="display:flex;justify-content:space-between;align-items:center;padding:6px 0">
+       <span>#${e.id} — ${e.correct}/${e.total} — ${e.created_at}</span>
+       <button class="ghost" data-view-exam="${e.id}">View</button>
+     </div>`).join('');
+  $('examListRows').querySelectorAll('[data-view-exam]').forEach(b=>{
+    b.addEventListener('click', ()=> openExamReport(parseInt(b.dataset.viewExam,10)));
+  });
+  if (!examMode) card.style.display = '';
+}
+
+async function resumeExam(){
+  const raw = localStorage.getItem('activeExam');
+  if (!raw) return false;
+  try { exam = JSON.parse(raw); } catch(e) { clearActiveExam(); return false; }
+  if (!exam || !exam.id || !exam.ends_at) { clearActiveExam(); return false; }
+  const { status } = await examApi(`/api/exam/${exam.id}/question`);
+  if (status === 200) { await enterExamRunning(); return true; }
+  if (status === 409) { examFinishFetchReport(); return true; }
+  clearActiveExam();
+  return false;
+}
+
+// wire exam buttons
+$('examBtn').addEventListener('click', enterExamSetup);
+$('examSetupBack').addEventListener('click', leaveExamToPractice);
+$('examStartBtn').addEventListener('click', startExam);
+$('examSubmitBtn').addEventListener('click', examSubmitAnswer);
+$('examAnswer').addEventListener('keydown', e=>{ if (e.key === 'Enter') { e.preventDefault(); examSubmitAnswer(); } });
+$('reportBackBtn').addEventListener('click', async ()=>{ leaveExamToPractice(); await loadPastExams(); });
+
+// keyboard shortcuts must not leak into exam mode
+document.addEventListener('keydown', e=>{
+  if (!examMode) return;
+  const tag = (e.target.tagName || '').toLowerCase();
+  if (tag === 'input' && e.target.id === 'examAnswer') {
+    if (e.key === 'Enter') return; // handled above
+  }
+  e.stopPropagation();
+}, true);
+
+buildExamTopics();
+resumeExam().then(resumed => { if (!resumed) loadPastExams(); });
+
 </script>
 </body>
 </html>

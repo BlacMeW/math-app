@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use axum::{
     body::Body,
-    extract::State,
+    extract::{Path, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -726,6 +726,255 @@ async fn llm_status(State(state): State<AppState>) -> impl IntoResponse {
     .into_response()
 }
 
+#[derive(Deserialize)]
+struct CreateExamReq {
+    topics: Vec<String>,
+    count: i64,
+    minutes: i64,
+}
+
+#[derive(Deserialize)]
+struct ExamAnswerReq {
+    index: i64,
+    /// Exam answers are integers, like practice questions.
+    answer: f64,
+}
+
+/// POST /api/exam — start a timed exam. Validates topics, count (5..=20)
+/// and minutes (1..=60); invalid input gets a 400.
+async fn create_exam(
+    State(state): State<AppState>,
+    Json(req): Json<CreateExamReq>,
+) -> axum::response::Response {
+    if req.topics.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "no topics"})),
+        )
+            .into_response();
+    }
+    if req.topics.iter().any(|t| Topic::parse(t).is_none()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "unknown topic"})),
+        )
+            .into_response();
+    }
+    if !(5..=20).contains(&req.count) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "count must be between 5 and 20"})),
+        )
+            .into_response();
+    }
+    if !(1..=60).contains(&req.minutes) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "minutes must be between 1 and 60"})),
+        )
+            .into_response();
+    }
+    let id = match state.db.create_exam(&req.topics, req.count, req.minutes).await {
+        Ok(id) => id,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": e.to_string()})),
+            )
+                .into_response()
+        }
+    };
+    // Report the server-computed deadline so the client counts down
+    // against the server clock.
+    let ends_at = match state.db.exam_row(id).await {
+        Ok(Some((_, ends_at, _))) => ends_at,
+        _ => String::new(),
+    };
+    Json(serde_json::json!({
+        "id": id,
+        "count": req.count,
+        "ends_at": ends_at,
+    }))
+    .into_response()
+}
+
+/// GET /api/exam/{id}/question — the current unanswered question, without
+/// the answer. Time-up exams are closed out and then refused with a 409.
+async fn exam_question(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> axum::response::Response {
+    let row = match state.db.exam_row(id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "unknown exam"})),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": e.to_string()})),
+            )
+                .into_response()
+        }
+    };
+    if state.db.exam_expired(id).await.unwrap_or(false) {
+        let _ = state.db.finish_unanswered(id).await;
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": "exam is over"})),
+        )
+            .into_response();
+    }
+    match state.db.current_question(id).await {
+        Ok(Some(q)) => Json(serde_json::json!({
+            "index": q.idx,
+            "count": row.0,
+            "topic": q.topic,
+            "difficulty": q.difficulty,
+            "prompt": q.prompt,
+        }))
+        .into_response(),
+        Ok(None) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": "exam is over"})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+/// POST /api/exam/{id}/answer — grade the answer to the current question.
+/// Graded answers count in the normal stats/streak, and wrong ones are
+/// added to Review mistakes.
+async fn exam_answer(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(req): Json<ExamAnswerReq>,
+) -> axum::response::Response {
+    match state.db.exam_row(id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "unknown exam"})),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": e.to_string()})),
+            )
+                .into_response()
+        }
+    }
+    if state.db.exam_expired(id).await.unwrap_or(false) {
+        let _ = state.db.finish_unanswered(id).await;
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": "exam is over"})),
+        )
+            .into_response();
+    }
+    let given = req.answer as i64;
+    let outcome = match state.db.answer_question(id, req.index, given).await {
+        Ok(Some(outcome)) => outcome,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "unknown exam"})),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": e.to_string()})),
+            )
+                .into_response()
+        }
+    };
+    match outcome {
+        db::AnswerOutcome::Conflict => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": "already answered"})),
+        )
+            .into_response(),
+        db::AnswerOutcome::Graded(g) => {
+            let difficulty = Difficulty::parse(&g.difficulty).unwrap_or(Difficulty::Medium);
+            if let Err(e) = state
+                .db
+                .record(difficulty, &g.topic, &g.prompt, g.answer, given, g.correct)
+                .await
+            {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"error": e.to_string()})),
+                )
+                    .into_response();
+            }
+            if !g.correct {
+                if let Err(e) =
+                    state.db.add_mistake(&g.topic, &g.difficulty, &g.prompt, g.answer).await
+                {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({"error": e.to_string()})),
+                    )
+                        .into_response();
+                }
+            }
+            Json(serde_json::json!({"correct": g.correct, "done": g.done})).into_response()
+        }
+    }
+}
+
+/// GET /api/exam/{id}/report — results for a finished exam; 409 while the
+/// exam is still running, 404 for an unknown exam id.
+async fn exam_report(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> axum::response::Response {
+    match state.db.exam_report(id).await {
+        Ok(db::ExamReportOutcome::Over(report)) => Json(report).into_response(),
+        Ok(db::ExamReportOutcome::Running) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": "exam still running"})),
+        )
+            .into_response(),
+        Ok(db::ExamReportOutcome::NotFound) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "unknown exam"})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+/// GET /api/exams — the last 10 finished exams, newest first.
+async fn list_exams(State(state): State<AppState>) -> axum::response::Response {
+    match state.db.recent_exams().await {
+        Ok(exams) => Json(exams).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
 fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/question", post(new_question))
@@ -743,6 +992,11 @@ fn router(state: AppState) -> Router {
         .route("/api/review/next", get(review_next))
         .route("/api/review/answer", post(review_answer))
         .route("/api/plot", post(plot::plot))
+        .route("/api/exam", post(create_exam))
+        .route("/api/exams", get(list_exams))
+        .route("/api/exam/{id}/question", get(exam_question))
+        .route("/api/exam/{id}/answer", post(exam_answer))
+        .route("/api/exam/{id}/report", get(exam_report))
         .fallback_service(ServeDir::new("static"))
         .with_state(state)
 }
@@ -1695,5 +1949,398 @@ mod tests {
         db.add_mistake("algebra", "easy", "2+2?", 4).await.unwrap();
         assert_eq!(db.review_due_count().await.unwrap(), 1);
         let _ = std::fs::remove_file(&path);
+    }
+    // ---------- exam mode ----------
+
+    #[tokio::test]
+    async fn exam_create_rejects_invalid_input() {
+        let state = test_app().await;
+        let app = router(state.clone());
+        let bad_bodies = [
+            json!({"topics": [], "count": 5, "minutes": 5}),
+            json!({"topics": ["nonsense"], "count": 5, "minutes": 5}),
+            json!({"topics": ["algebra"], "count": 4, "minutes": 5}),
+            json!({"topics": ["algebra"], "count": 21, "minutes": 5}),
+            json!({"topics": ["algebra"], "count": 5, "minutes": 0}),
+            json!({"topics": ["algebra"], "count": 5, "minutes": 61}),
+        ];
+        for body in bad_bodies {
+            let (status, _) = post_json(app.clone(), "/api/exam", body.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn exam_create_returns_id_and_ends_at() {
+        let state = test_app().await;
+        let app = router(state.clone());
+        let (status, body) = post_json(
+            app,
+            "/api/exam",
+            json!({"topics": ["algebra", "limits"], "count": 5, "minutes": 10}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let id = body["id"].as_i64().unwrap();
+        assert!(id >= 1);
+        assert_eq!(body["count"], 5);
+        let ends_at = body["ends_at"].as_str().unwrap();
+        assert!(!ends_at.is_empty());
+        // Shape: YYYY-MM-DD HH:MM:SS
+        assert_eq!(ends_at.len(), 19, "ends_at: {ends_at}");
+        assert_eq!(&ends_at[4..5], "-");
+        assert_eq!(&ends_at[7..8], "-");
+        assert_eq!(&ends_at[10..11], " ");
+        assert_eq!(&ends_at[13..14], ":");
+        assert_eq!(&ends_at[16..17], ":");
+        // all digits in the numeric positions
+        for (i, c) in ends_at.chars().enumerate() {
+            let numeric = matches!(i, 0..=3 | 5..=6 | 8..=9 | 11..=12 | 14..=15 | 17..=18);
+            if numeric {
+                assert!(c.is_ascii_digit(), "ends_at: {ends_at}");
+            }
+        }
+    }
+    /// A fresh exam for the given topics, returns its id.
+    async fn start_exam(app: axum::Router, topics: serde_json::Value) -> i64 {
+        let (status, body) = post_json(
+            app,
+            "/api/exam",
+            json!({"topics": topics, "count": 5, "minutes": 10}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        body["id"].as_i64().unwrap()
+    }
+
+    /// The stored answer for question `idx` of an exam, read straight from SQL
+    /// because the question endpoint never exposes it.
+    async fn stored_answer(state: &AppState, exam_id: i64, idx: i64) -> i64 {
+        sqlx::query_as::<_, (i64,)>(
+            "SELECT answer FROM exam_questions WHERE exam_id = ? AND idx = ?",
+        )
+        .bind(exam_id)
+        .bind(idx)
+        .fetch_one(&state.db.0)
+        .await
+        .unwrap()
+        .0
+    }
+
+    /// A question GET that keeps the raw body around as well as the parsed
+    /// value, so we can assert the answer never leaks in the serialized form.
+    async fn get_question(app: axum::Router, exam_id: i64) -> (StatusCode, String, serde_json::Value) {
+        let path = format!("/api/exam/{exam_id}/question");
+        let res = app
+            .oneshot(Request::get(&path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes).to_string();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        (status, text, value)
+    }
+
+    #[tokio::test]
+    async fn exam_question_is_stable_and_hides_answer() {
+        let state = test_app().await;
+        let app = router(state.clone());
+        let id = start_exam(app.clone(), json!(["algebra"])).await;
+
+        let (s1, _, q1) = get_question(app.clone(), id).await;
+        assert_eq!(s1, StatusCode::OK);
+        let (s2, _, q2) = get_question(app.clone(), id).await;
+        assert_eq!(s2, StatusCode::OK);
+
+        assert_eq!(q1["index"], q2["index"]);
+        assert_eq!(q1["prompt"], q2["prompt"]);
+        assert_eq!(q1["index"], 0);
+        assert_eq!(q1["difficulty"], "medium");
+
+        // The answer must not appear anywhere in the serialized question.
+        let (_, raw, _) = get_question(app, id).await;
+        assert!(!raw.contains("answer"), "raw body: {raw}");
+    }
+
+    #[tokio::test]
+    async fn exam_adaptive_difficulty() {
+        let state = test_app().await;
+        let app = router(state.clone());
+
+        // Correct answers make the next question harder.
+        let id = start_exam(app.clone(), json!(["algebra"])).await;
+        let (_, _, q1) = get_question(app.clone(), id).await;
+        assert_eq!(q1["difficulty"], "medium");
+        let correct = stored_answer(&state, id, 0).await;
+        let (status, body) = post_json(
+            app.clone(),
+            &format!("/api/exam/{id}/answer"),
+            json!({"index": 0, "answer": correct}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert_eq!(body["correct"], true);
+        assert_eq!(body["done"], false);
+        let (_, _, q2) = get_question(app.clone(), id).await;
+        assert_eq!(q2["difficulty"], "hard", "q2: {q2}");
+
+        // A wrong answer makes the next question easier.
+        let id2 = start_exam(app.clone(), json!(["limits"])).await;
+        let (_, _, q1) = get_question(app.clone(), id2).await;
+        assert_eq!(q1["difficulty"], "medium");
+        let (status, body) = post_json(
+            app.clone(),
+            &format!("/api/exam/{id2}/answer"),
+            json!({"index": 0, "answer": 999999}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert_eq!(body["correct"], false);
+        let (_, _, q2) = get_question(app, id2).await;
+        assert_eq!(q2["difficulty"], "easy", "q2: {q2}");
+    }
+
+    #[tokio::test]
+    async fn exam_answer_conflicts() {
+        let state = test_app().await;
+        let app = router(state.clone());
+        let id = start_exam(app, json!(["algebra"])).await;
+        // Questions materialize on first GET; fetch q1 before reading its answer.
+        let (status, _, q1) = get_question(router(state.clone()), id).await;
+        assert_eq!(status, StatusCode::OK, "q1: {q1}");
+        assert_eq!(q1["index"], 0);
+        let correct = stored_answer(&state, id, 0).await;
+
+        let (status, _) = post_json(
+            router(state.clone()),
+            &format!("/api/exam/{id}/answer"),
+            json!({"index": 0, "answer": correct}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Answering the same question again is a conflict.
+        let (status, _) = post_json(
+            router(state.clone()),
+            &format!("/api/exam/{id}/answer"),
+            json!({"index": 0, "answer": correct}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        // So is answering a question that is not the current one. (After
+        // answering index 0, index 1 IS the current question, so use index 2.)
+        let (status, _) = post_json(
+            router(state.clone()),
+            &format!("/api/exam/{id}/answer"),
+            json!({"index": 2, "answer": 1}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn exam_unknown_id_404() {
+        let app = router(test_app().await);
+        let id = 999999;
+
+        let (status, _, _) = get_question(app.clone(), id).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, _) = post_json(
+            app.clone(),
+            &format!("/api/exam/{id}/answer"),
+            json!({"index": 0, "answer": 1}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // The report endpoint also reports a plain 404, not a 409.
+        let path = format!("/api/exam/{id}/report");
+        let res = app
+            .oneshot(Request::get(&path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn exam_time_up_marks_unanswered_wrong() {
+        let state = test_app().await;
+        let app = router(state.clone());
+        let id = start_exam(app.clone(), json!(["algebra"])).await;
+
+        // Answer index 0 correctly (question must exist before reading answer).
+        let (status, _, q) = get_question(app.clone(), id).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(q["index"], 0);
+        let correct = stored_answer(&state, id, 0).await;
+        let (status, body) = post_json(
+            app.clone(),
+            &format!("/api/exam/{id}/answer"),
+            json!({"index": 0, "answer": correct}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+
+        // Expire the exam.
+        sqlx::query("UPDATE exams SET ends_at = datetime('now','-1 minutes') WHERE id = ?")
+            .bind(id)
+            .execute(&state.db.0)
+            .await
+            .unwrap();
+
+        // No more questions, and answers are refused.
+        let (status, _, _) = get_question(app.clone(), id).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, _) = post_json(
+            app.clone(),
+            &format!("/api/exam/{id}/answer"),
+            json!({"index": 1, "answer": 1}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        // The report is available and counts unanswered questions as wrong.
+        let path = format!("/api/exam/{id}/report");
+        let res = app
+            .clone()
+            .oneshot(Request::get(&path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(report["total"], 5);
+        assert_eq!(report["correct"], 1);
+        assert_eq!(report["answered"], 1);
+        assert_eq!(report["score_pct"], 20.0);
+        let items = report["items"].as_array().unwrap();
+        assert_eq!(items.len(), 5);
+        for item in items {
+            if item["given"].is_null() {
+                assert_eq!(item["correct"], false, "unanswered item: {item}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn exam_report_running_then_over() {
+        let state = test_app().await;
+        let app = router(state.clone());
+        let id = start_exam(app.clone(), json!(["algebra"])).await;
+
+        // Report is refused while the exam is running.
+        let path = format!("/api/exam/{id}/report");
+        let res = app
+            .clone()
+            .oneshot(Request::get(&path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+
+        // Answer all five questions, reading each stored answer via SQL.
+        for idx in 0..5 {
+            let (status, _, q) = get_question(app.clone(), id).await;
+            assert_eq!(status, StatusCode::OK, "question {idx}: {q}");
+            assert_eq!(q["index"], idx);
+            let correct = stored_answer(&state, id, idx).await;
+            // Answer half correctly, half wrongly, so both flags appear.
+            let given = if idx % 2 == 0 { correct } else { 999999 };
+            let (status, body) = post_json(
+                app.clone(),
+                &format!("/api/exam/{id}/answer"),
+                json!({"index": idx, "answer": given}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "answer {idx}: {body}");
+            assert_eq!(body["correct"], idx % 2 == 0);
+            assert_eq!(body["done"], idx == 4);
+        }
+
+        // Now the report is complete.
+        let res = app
+            .oneshot(Request::get(&path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(report["answered"], 5);
+        let items = report["items"].as_array().unwrap();
+        assert_eq!(items.len(), 5);
+        for item in items {
+            assert!(item["prompt"].is_string(), "item: {item}");
+            assert!(item["given"].is_number(), "item: {item}");
+            assert!(item["answer"].is_number(), "item: {item}");
+            assert!(item["correct"].is_boolean(), "item: {item}");
+        }
+    }
+
+    #[tokio::test]
+    async fn list_exams_shows_only_finished_newest_first() {
+        let state = test_app().await;
+        let app = router(state.clone());
+
+        // Two running exams: A first, then B.
+        let a = start_exam(app.clone(), json!(["algebra"])).await;
+        let b = start_exam(app.clone(), json!(["trig"])).await;
+        assert!(b > 0, "second exam must be created");
+
+        // Neither is finished or expired, so the list is empty.
+        let list = get_json(app.clone(), "/api/exams").await;
+        assert_eq!(list, json!([]), "running exams must not be listed");
+
+        // Finish exam A entirely by answering all five questions.
+        for idx in 0..5 {
+            let (status, _, q) = get_question(app.clone(), a).await;
+            assert_eq!(status, StatusCode::OK, "question {idx}: {q}");
+            assert_eq!(q["index"], idx);
+            let correct = stored_answer(&state, a, idx).await;
+            let given = if idx % 2 == 0 { correct } else { 999999 };
+            let (status, body) = post_json(
+                app.clone(),
+                &format!("/api/exam/{a}/answer"),
+                json!({"index": idx, "answer": given}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "answer {idx}: {body}");
+        }
+
+        // Now only A appears, with its totals.
+        let list = get_json(app.clone(), "/api/exams").await;
+        let arr = list.as_array().unwrap();
+        assert_eq!(arr.len(), 1, "expected only A listed: {list}");
+        assert_eq!(arr[0]["id"], a);
+        assert_eq!(arr[0]["total"], 5);
+
+        // Finish exam C (created after A, so it becomes newest).
+        let c = start_exam(app.clone(), json!(["limits"])).await;
+        for idx in 0..5 {
+            let (status, _, q) = get_question(app.clone(), c).await;
+            assert_eq!(status, StatusCode::OK, "question {idx}: {q}");
+            let correct = stored_answer(&state, c, idx).await;
+            let given = if idx % 2 == 0 { correct } else { 999999 };
+            let (status, body) = post_json(
+                app.clone(),
+                &format!("/api/exam/{c}/answer"),
+                json!({"index": idx, "answer": given}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "answer {idx}: {body}");
+        }
+
+        // C is newest, so it comes first; the list is capped at 10.
+        let list = get_json(app.clone(), "/api/exams").await;
+        let arr = list.as_array().unwrap();
+        assert!(arr.len() <= 10, "list too long: {list}");
+        assert_eq!(arr[0]["id"], c, "newest finished exam must come first: {list}");
     }
 }
