@@ -360,6 +360,47 @@
   }
   .calc-row.has-err { flex-wrap: wrap; }
   .calc-row.has-err .calc-row-input { border-color: var(--bad); }
+
+  /* parameter sliders (auto-shown when an expression uses a letter like a, b) */
+  .calc-slider-row {
+    display: flex; align-items: center; gap: 8px;
+    margin: 6px 0;
+  }
+  .calc-slider-name {
+    font-family: var(--mono); font-size: .85rem; font-weight: 700;
+    color: var(--accent); width: 14px; text-align: center; flex: 0 0 auto;
+  }
+  .calc-slider-row input[type="range"] { flex: 1 1 auto; min-width: 0; accent-color: var(--accent); }
+  .calc-slider-val {
+    font-family: var(--mono); font-size: .78rem; color: var(--muted);
+    width: 34px; text-align: right; flex: 0 0 auto;
+  }
+  .calc-slider-play {
+    flex: 0 0 auto; width: 26px; height: 26px; border-radius: 7px;
+    border: 1px solid var(--border); background: var(--card-2); color: var(--text);
+    font-size: .7rem; cursor: pointer; line-height: 1;
+  }
+  .calc-slider-play:hover { border-color: var(--accent); color: var(--accent); }
+  .calc-slider-play.on { border-color: var(--accent); background: rgba(56,189,248,.15); color: var(--accent); }
+
+  /* math keyboard */
+  .calc-kbd { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 10px; }
+  .calc-kbd button {
+    border: 1px solid var(--border); background: var(--card-2); color: var(--text);
+    border-radius: 7px; padding: 4px 9px; font-size: .82rem; cursor: pointer;
+    font-family: var(--mono); line-height: 1.2;
+  }
+  .calc-kbd button:hover { border-color: var(--accent); color: var(--accent); }
+
+  /* (x, y) tooltip for special points */
+  .calc-point-tip {
+    position: absolute; z-index: 5; pointer-events: none;
+    background: rgba(255,255,255,.96); border: 1px solid var(--border);
+    border-radius: 8px; padding: 4px 9px;
+    font-family: var(--mono); font-size: .78rem; color: var(--text);
+    box-shadow: 0 2px 10px rgba(0,0,0,.15);
+    transform: translate(-50%, -130%); white-space: nowrap;
+  }
   .calc .canvas-wrap {
     position: relative;
     background: #fff; border: 1px solid var(--border-soft);
@@ -657,11 +698,14 @@
               <button class="primary" id="calcAddBtn" type="button" title="Add a function">+</button>
             </div>
             <div id="calcExprs"></div>
+            <div id="calcSliders"></div>
+            <div class="calc-kbd" id="calcKbd"></div>
             <div class="bubble-row" id="calcPresets"></div>
           </div>
           <div class="calc-graph-side">
         <div class="canvas-wrap">
           <canvas id="calcGraph" tabindex="0"></canvas>
+          <div class="calc-point-tip" id="calcPointTip" hidden></div>
           <div class="canvas-controls">
             <button id="calcZoomInBtn" type="button" title="Zoom in">+</button>
             <button id="calcZoomOutBtn" type="button" title="Zoom out">&#8722;</button>
@@ -3026,6 +3070,18 @@ let calcItems = [];         // list of function rows
 let calcView = null;        // {x_min,x_max,y_min,y_max}
 let calcHover = null;       // {x, y} world coords or null
 let calcDrag = null;        // {startX, startY, view} while panning
+let calcDragMoved = false;  // true once a drag exceeds the click threshold
+
+// Slider parameters (the unknown letters in an expression, e.g. a, b, k). Names are
+// shared across rows: 'a' in two expressions is one slider with one value.
+let calcCurrentParams = {}; // name -> current value, read by compiled expressions
+let calcParamNames = [];    // known parameter letters, first-seen order
+const CALC_PARAM_VALUES = {}; // name -> value, persists across re-render
+
+// Special-point markers (intercepts, extrema, intersections) and click tooltip.
+let calcFeatures = [];      // [{x, y, type, color}] computed on each draw
+const calcSliderAnims = {}; // name -> requestAnimationFrame id while animating
+let calcTip = null;         // {px, py} css coords of the open (x, y) tooltip
 
 // ---- Expression tokenizer ----
 // Accepts ^ for powers, implicit multiplication and a few friendly aliases.
@@ -3073,7 +3129,10 @@ function calcTokenize(src) {
       toks.push({ t: 'name', v: name });
       i = j; continue;
     }
-    if ('+-*/^(),'.indexOf(c) >= 0) { toks.push({ t: c }); i++; continue; }
+    // "=" is tokenised so each side of a relation (see calcImplicitBranches) can be
+    // compiled on its own. The parser has no use for it, so a stray "=" in a plain
+    // expression still surfaces as "Unexpected \"=\"" rather than a charset error.
+    if ('+-*/^(),='.indexOf(c) >= 0) { toks.push({ t: c }); i++; continue; }
     throw new Error('Unexpected character "' + c + '"');
   }
   return toks;
@@ -3099,17 +3158,27 @@ const CALC_FNS1 = {
 };
 const CALC_FNS2 = { atan2: Math.atan2, min: Math.min, max: Math.max, pow: Math.pow };
 
-function calcCompile(source) {
+// `vars` is an optional list of names that stand for slider parameters, e.g.
+// calcCompile('a*x^2 + b', ['a', 'b']). They are read from calcCurrentParams at call
+// time, so moving a slider changes the curve without recompiling. Names not listed
+// here still throw, keeping typos visible.
+// `opts.yVar` makes `y` a real second input, so the compiled function takes (x, y).
+// That is what lets an implicit relation such as "x^2 + y^2 = 9" be evaluated;
+// without it `y` is an unknown name.
+function calcCompile(source, vars, opts) {
   const raw = String(source == null ? '' : source).trim();
   if (!raw) throw new Error('Type an expression in x first.');
 
   const toks = calcTokenize(raw);
   if (!toks.length) throw new Error('Type an expression in x first.');
 
+  const hasY = !!(opts && opts.yVar);
+  const isParam = (v) => Array.isArray(vars) && vars.indexOf(v) >= 0;
+
   // Implicit multiplication: 2x, 2sin(x), (x+1)(x-1), x sin(x).
   // A name only counts as a *value* when it can stand alone (variable, constant or
   // single-argument function); otherwise it is a function header and its "(" follows.
-  const isValueName = (v) => v === 'x' || v === 't'
+  const isValueName = (v) => v === 'x' || v === 't' || isParam(v) || (hasY && v === 'y')
     || Object.prototype.hasOwnProperty.call(CALC_CONSTS, v)
     || (CALC_FNS1[v] !== undefined && !CALC_FNS2[v]);
   const toks2 = [];
@@ -3159,7 +3228,11 @@ function calcCompile(source) {
       const op = next().t;
       const rhs = parseTerm();
       const l = node, r = rhs;
-      node = op === '+' ? (x) => l(x) + r(x) : (x) => l(x) - r(x);
+      // With yVar the tree carries a second argument; without it only x is passed,
+      // so single-variable expressions keep their existing behaviour exactly.
+      node = op === '+'
+        ? ((x, y) => l(x, y) + r(x, y))
+        : ((x, y) => l(x, y) - r(x, y));
     }
     return node;
   }
@@ -3170,15 +3243,15 @@ function calcCompile(source) {
       const op = next().t;
       const rhs = parseUnary();
       const l = node, r = rhs;
-      if (op === '*') node = (x) => l(x) * r(x);
-      else node = (x) => l(x) / r(x);
+      if (op === '*') node = (x, y) => l(x, y) * r(x, y);
+      else node = (x, y) => l(x, y) / r(x, y);
     }
     return node;
   }
 
   // Unary minus/plus, but exponent binds tighter.
   function parseUnary() {
-    if (at('-')) { next(); const v = parseUnary(); return (x) => -v(x); }
+    if (at('-')) { next(); const v = parseUnary(); return (x, y) => -v(x, y); }
     if (at('+')) { next(); return parseUnary(); }
     return parsePower();
   }
@@ -3188,7 +3261,7 @@ function calcCompile(source) {
     if (at('^')) {
       next();
       const exp = parseUnary();          // right-assoc, and 2^-1 works
-      return (x) => Math.pow(base(x), exp(x));
+      return (x, y) => Math.pow(base(x, y), exp(x, y));
     }
     return base;
   }
@@ -3210,6 +3283,13 @@ function calcCompile(source) {
       next();
       const name = tk.v;
       if (name === 'x' || name === 't') return (x) => x;
+      // Second input, used by implicit relations such as "x^2 + y^2 = 9".
+      if (hasY && name === 'y') return (x, y) => y;
+      // Slider parameter: read the live value so dragging the slider updates the plot.
+      if (isParam(name)) return () => {
+        const v = calcCurrentParams && calcCurrentParams[name];
+        return typeof v === 'number' ? v : 0;
+      };
       if (Object.prototype.hasOwnProperty.call(CALC_CONSTS, name)) { const v = CALC_CONSTS[name]; return () => v; }
       const fn = CALC_FNS1[name] || (name === 'atan2' ? Math.atan2 : undefined);
       if (!fn) throw new Error('Unknown function or variable "' + tk.v + '"');
@@ -3222,21 +3302,21 @@ function calcCompile(source) {
           expect(')', 'a closing ")"');
           if (CALC_FNS2[name]) {
             const g = CALC_FNS2[name];
-            return (x) => g(a(x), b(x));
+            return (x, y) => g(a(x, y), b(x, y));
           }
           throw new Error(name + '() takes one argument');
         }
         expect(')', 'a closing ")"');
         if (!fn) throw new Error(name + '() takes two arguments');
         if ((name === 'min' || name === 'max')) throw new Error(name + '() takes two arguments');
-        return (x) => fn(a(x));
+        return (x, y) => fn(a(x, y));
       }
       // Bare function name without parentheses, e.g. "sin x" or "sqrt 2".
       const nxt = peek();
       const nxtStartsOperand = !!nxt && (nxt.t === 'num' || nxt.t === '(' || nxt.t === 'name');
       if (!nxtStartsOperand) throw new Error('Missing argument for ' + tk.v + '()');
       const arg = parseUnary();
-      return (x) => fn(arg(x));
+      return (x, y) => fn(arg(x, y));
     }
 
     throw new Error('Unexpected "' + tk.t + '"');
@@ -3251,9 +3331,10 @@ function calcCompile(source) {
 // ---- Persistence ----
 function calcSaveList() {
   try {
-    localStorage.setItem(CALC_STORAGE_KEY, JSON.stringify(
-      calcItems.map((it) => ({ expr: it.expr, visible: it.visible }))
-    ));
+    localStorage.setItem(CALC_STORAGE_KEY, JSON.stringify({
+      items: calcItems.map((it) => ({ expr: it.expr, visible: it.visible })),
+      params: CALC_PARAM_VALUES
+    }));
   } catch (e) { /* storage full/blocked: plotting still works */ }
 }
 
@@ -3261,8 +3342,16 @@ function calcLoadList() {
   let saved = null;
   try { saved = JSON.parse(localStorage.getItem(CALC_STORAGE_KEY) || 'null'); } catch (e) { saved = null; }
   calcItems = [];
-  if (Array.isArray(saved)) {
-    saved.forEach((it, idx) => {
+  // Older saves stored a bare array of items; both shapes are accepted.
+  let rows = Array.isArray(saved) ? saved : (saved && Array.isArray(saved.items) ? saved.items : []);
+  if (saved && !Array.isArray(saved) && saved.params && typeof saved.params === 'object') {
+    Object.keys(saved.params).forEach((k) => {
+      const v = Number(saved.params[k]);
+      if (isFinite(v)) CALC_PARAM_VALUES[k] = v;
+    });
+  }
+  if (Array.isArray(rows)) {
+    rows.forEach((it, idx) => {
       if (!it || typeof it.expr !== 'string') return;
       calcItems.push(calcMakeItem(it.expr, it.visible !== false, idx));
     });
@@ -3270,14 +3359,292 @@ function calcLoadList() {
   if (!calcItems.length) {
     calcItems.push(calcMakeItem('sin(x)', true, 0));
   }
+  // Restore slider positions only for letters an item actually uses: an expression
+  // edited since the last save can leave an orphaned value in storage forever.
+  Object.keys(CALC_PARAM_VALUES).forEach((k) => {
+    if (calcParamNames.indexOf(k) < 0) delete CALC_PARAM_VALUES[k];
+  });
+  calcParamNames = calcParamNames.filter((n) => calcItems.some((it) => (it.pnames || []).indexOf(n) >= 0));
+  calcParamNames.sort();
+  calcCurrentParams = Object.assign({}, CALC_PARAM_VALUES);
 }
 
-// Compile one item's expression; sets item.fn / item.err.
+// Letters in an expression that are neither x nor a built-in constant nor a
+// built-in function are slider parameters (e.g. a, b, k in "a*x^2 + b").
+// In a relation like "y = 2x + 1" y is the dependent variable, not a parameter;
+// callers on that path pass opts.skipY. Everywhere else y is just an unknown
+// letter and gets a slider like any other.
+function calcFreeParams(src, opts) {
+  const skipY = !!(opts && opts.skipY);
+  let toks;
+  try { toks = calcTokenize(String(src == null ? '' : src)); } catch (e) { return []; }
+  const out = [];
+  toks.forEach((tk) => {
+    if (tk.t !== 'name') return;
+    const v = tk.v;
+    if (v === 'x' || v === 't') return;
+    if (skipY && v === 'y') return;
+    if (Object.prototype.hasOwnProperty.call(CALC_CONSTS, v)) return;
+    if (CALC_FNS1[v] !== undefined) return;
+    if (out.indexOf(v) < 0) out.push(v);
+  });
+  return out;
+}
+
+// ---- Parameter sliders (auto-shown for unknown letters like a, b) ----
+function calcStopAnim(name) {
+  const id = calcSliderAnims[name];
+  if (id) { cancelAnimationFrame(id); delete calcSliderAnims[name]; }
+}
+
+// One place writes a slider value: both the persistent map and the snapshot the
+// compiled expressions read must stay in sync, then everything redraws.
+// The compiled closures read calcCurrentParams at call time, so there is no need
+// to recompile or re-classify items when only a parameter value changes.
+function calcSetParam(name, v, opts) {
+  // The animation loop can outlive an expression edit: if the letter is no longer
+  // registered, stop its animation instead of writing an orphaned value every frame.
+  if (calcParamNames.indexOf(name) < 0) { calcStopAnim(name); return; }
+  const val = Math.max(-5, Math.min(5, v));
+  CALC_PARAM_VALUES[name] = val;
+  calcCurrentParams[name] = val;
+  calcSaveList();
+  drawCalcGraph();
+  if (!(opts && opts.noSync)) calcRenderSliders();
+}
+
+// ▶ animates the slider: sweeps from -5 to 5 and wraps, ~2 units per second.
+function calcSliderAnim(name) {
+  if (calcSliderAnims[name]) {
+    calcStopAnim(name);
+    calcRenderSliders();
+    return;
+  }
+  let last = performance.now();
+  const step = (now) => {
+    const dt = Math.min(0.1, (now - last) / 1000);
+    last = now;
+    let v = (typeof CALC_PARAM_VALUES[name] === 'number' ? CALC_PARAM_VALUES[name] : 1) + dt * 2;
+    if (v > 5) v = -5;
+    calcSetParam(name, v, { noSync: true });
+    const rng = document.querySelector('#calcSliders input[data-param="' + name + '"]');
+    if (rng) rng.value = String(CALC_PARAM_VALUES[name]);
+    const lab = document.querySelector('#calcSliders [data-val="' + name + '"]');
+    if (lab) lab.textContent = (Math.round(CALC_PARAM_VALUES[name] * 100) / 100).toFixed(1);
+    calcSliderAnims[name] = requestAnimationFrame(step);
+  };
+  calcSliderAnims[name] = requestAnimationFrame(step);
+  calcRenderSliders();
+}
+
+function calcRenderSliders() {
+  const box = $('calcSliders');
+  if (!box) return;
+  // Stop animations for letters no longer present in any expression.
+  calcParamNames.slice().forEach((n) => {
+    const used = calcItems.some((it) => (it.pnames || []).indexOf(n) >= 0);
+    if (!used) { calcStopAnim(n); const i = calcParamNames.indexOf(n); if (i >= 0) calcParamNames.splice(i, 1); }
+  });
+  box.innerHTML = '';
+  if (!calcParamNames.length) return;
+  const title = document.createElement('div');
+  title.className = 'calc-side-title';
+  title.style.marginTop = '10px';
+  title.textContent = 'Sliders';
+  box.appendChild(title);
+  calcParamNames.forEach((name) => {
+    const val = typeof CALC_PARAM_VALUES[name] === 'number' ? CALC_PARAM_VALUES[name] : 1;
+    const row = document.createElement('div');
+    row.className = 'calc-slider-row';
+
+    const lab = document.createElement('span');
+    lab.className = 'calc-slider-name';
+    lab.textContent = name;
+    row.appendChild(lab);
+
+    const rng = document.createElement('input');
+    rng.type = 'range';
+    rng.min = '-5'; rng.max = '5'; rng.step = '0.1';
+    rng.value = String(val);
+    rng.setAttribute('data-param', name);
+    rng.title = name + ': -5 to 5';
+    rng.addEventListener('input', () => {
+      calcStopAnim(name);
+      calcSetParam(name, parseFloat(rng.value), { noSync: true });
+      out.textContent = parseFloat(rng.value).toFixed(1);
+    });
+    row.appendChild(rng);
+
+    const out = document.createElement('span');
+    out.className = 'calc-slider-val';
+    out.setAttribute('data-val', name);
+    out.textContent = val.toFixed(1);
+    row.appendChild(out);
+
+    const play = document.createElement('button');
+    play.type = 'button';
+    play.className = 'calc-slider-play' + (calcSliderAnims[name] ? ' on' : '');
+    play.textContent = calcSliderAnims[name] ? '⏸' : '▶';
+    play.title = 'Animate ' + name;
+    play.addEventListener('click', () => calcSliderAnim(name));
+    row.appendChild(play);
+
+    box.appendChild(row);
+  });
+}
+
+// Split "LHS = RHS" / "LHS < RHS" / "LHS > RHS" into an implicit F(x,y) expression.
+// Only '=' is treated as a curve; inequalities fall through to the error path
+// because the parser cannot build them.
+const CALC_RELATION = /^([^=<>]+?)\s*(=)\s*([^=<>]+)$/;
+
+// Does this expression mention both x and y? If so it is a relation in the plane
+// (a circle, ellipse, ...) rather than a function of x.
+function calcIsImplicit(src) {
+  const names = [];
+  try { calcTokenize(src).forEach((tk) => { if (tk.t === 'name') names.push(tk.v); }); }
+  catch (e) { return false; }
+  return names.indexOf('x') >= 0 && names.indexOf('y') >= 0;
+}
+
+// Solve F(x, y) = 0 for y and return every branch, as an array of {y} objects
+// ordered by y. A circle has two branches (upper and lower); a line has one.
+// Returning all of them matters: keeping only the first root would draw a
+// semicircle instead of a full circle.
+function calcImplicitBranches(lhsSrc, rhsSrc, cache) {
+  let f;
+  if (cache && cache.lhs === lhsSrc && cache.rhs === rhsSrc && cache.f) {
+    f = cache.f;
+  } else {
+    try {
+      const L = calcCompile(lhsSrc, calcParamNames, { yVar: true });
+      const R = calcCompile(rhsSrc, calcParamNames, { yVar: true });
+      f = (x, y) => L(x, y) - R(x, y);
+    } catch (e) { return null; }
+    if (cache) { cache.lhs = lhsSrc; cache.rhs = rhsSrc; cache.f = f; }
+  }
+
+  // The relation's scale is unknown before evaluation, so search a wide y-range
+  // once per x. STEPS controls how many branches can be separated.
+  const Y_MIN = -100, Y_MAX = 100, STEPS = 800;
+
+  return function (x) {
+    const roots = [];
+    let prevY = Y_MIN;
+    let prevV;
+    try { prevV = f(x, prevY); } catch (e) { return null; }
+    for (let i = 1; i <= STEPS; i++) {
+      const y = Y_MIN + (Y_MAX - Y_MIN) * i / STEPS;
+      let v;
+      try { v = f(x, y); } catch (e) { return null; }
+      if (!isFinite(prevV) || !isFinite(v)) { prevY = y; prevV = v; continue; }
+      if (prevV === 0) { roots.push(prevY); }
+      else if ((prevV < 0) !== (v < 0)) {
+        // Bisect the sign change to pin the root down.
+        let lo = prevY, hi = y, vlo = prevV;
+        for (let k = 0; k < 50; k++) {
+          const mid = (lo + hi) / 2;
+          let vm;
+          try { vm = f(x, mid); } catch (e) { vm = NaN; }
+          if (!isFinite(vm)) break;
+          if ((vlo < 0) !== (vm < 0)) hi = mid; else { lo = mid; vlo = vm; }
+        }
+        roots.push((lo + hi) / 2);
+      }
+      prevY = y; prevV = v;
+    }
+    if (!roots.length) return null;
+    roots.sort((a, b) => a - b);
+    // A tangent point (x = +/-r on a circle) makes the bisection land exactly on a
+    // grid line, where the exact-zero check above re-pushes the same value. Keep one.
+    const unique = [];
+    roots.forEach((y) => {
+      if (!unique.length || Math.abs(y - unique[unique.length - 1]) > 1e-9) unique.push(y);
+    });
+    return unique.map((y) => ({ y: y }));
+  };
+}
+
+// Register any slider parameters an expression introduces, defaulting new names to 1.
+function calcRegisterParams(names) {
+  names.forEach((n) => {
+    if (calcParamNames.indexOf(n) < 0) calcParamNames.push(n);
+    if (typeof CALC_PARAM_VALUES[n] !== 'number') CALC_PARAM_VALUES[n] = 1;
+  });
+  calcParamNames.sort();
+  calcCurrentParams = Object.assign({}, CALC_PARAM_VALUES);
+}
+
+// Compile one item's expression; sets item.kind / item.fn / item.err.
 function calcUpdateItem(item) {
   const src = String(item.expr == null ? '' : item.expr).trim();
+  item.kind = 'fn';
+  item.pnames = [];
+  item.branches = null;
   if (!src) { item.fn = null; item.err = ''; return; }
+
+  // --- A single number: nothing to plot, but not an error either. ---
+  if (/^-?\d+(\.\d+)?$/.test(src)) {
+    item.fn = null; item.err = '';
+    return;
+  }
+
+  // --- Vertical line: "x = 3". ---
+  const vert = /^x\s*=\s*(-?\d+(?:\.\d+)?)$/i.exec(src);
+  if (vert) {
+    item.kind = 'vertical';
+    item.xv = Number(vert[1]);
+    item.fn = null;
+    item.err = '';
+    return;
+  }
+
+  // --- Point: "(2, 3)". ---
+  const pt = /^\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)$/.exec(src);
+  if (pt) {
+    item.kind = 'point';
+    item.pxv = Number(pt[1]);
+    item.pyv = Number(pt[2]);
+    item.fn = null;
+    item.err = '';
+    return;
+  }
+
+  // --- Implicit curve: both x and y appear, e.g. "x^2 + y^2 = 9". ---
+  // "y = 2x + 1" also lands here, harmlessly: y appears only on the left, so the
+  // relation is linear in y and the solver finds exactly one root (the line itself).
+  const rel = CALC_RELATION.exec(src);
+  if (rel) {
+    if (!item.relCache) item.relCache = {};
+    const branches = calcImplicitBranches(rel[1], rel[3], item.relCache);
+    if (branches) {
+      item.kind = 'curve';
+      item.pnames = calcFreeParams(src, { skipY: true });
+      calcRegisterParams(item.pnames);
+      item.branches = branches;
+      item.fn = null;
+      item.err = '';
+      return;
+    }
+  }
+
+  // --- Plain function of x. ---
+  // The compiled tree only takes x (no yVar), so "y" is never a slider here: a
+  // slider row for a letter that cannot affect the graph would be a phantom.
+  // Relations handled above may still use y; a plain expression containing y is
+  // rejected with a clear message instead.
+  const plainParams = calcFreeParams(src);
+  if (plainParams.indexOf('y') >= 0) {
+    item.pnames = plainParams.filter((n) => n !== 'y');
+    calcRegisterParams(item.pnames);
+    item.fn = null;
+    item.err = 'Only x can be used here. Write it as y = ... or an expression in x.';
+    return;
+  }
+  item.pnames = plainParams;
+  calcRegisterParams(item.pnames);
   try {
-    item.fn = calcCompile(src);
+    item.fn = calcCompile(src, calcParamNames);
     item.err = '';
   } catch (err) {
     item.fn = null;
@@ -3290,6 +3657,8 @@ function calcMakeItem(expr, visible, colorIndex) {
     expr: expr,
     visible: visible !== false,
     color: CALC_PALETTE[(colorIndex || 0) % CALC_PALETTE.length],
+    kind: 'fn',
+    pnames: [],
     fn: null,
     err: ''
   };
@@ -3367,6 +3736,188 @@ function calcSample(fn, win, N) {
   return pts;
 }
 
+// ---- Special points: intercepts, extrema, intersections ----
+// Finds notable points of the visible function graphs so they can be marked with
+// dots. The jump guard mirrors the one in drawCalcGraph: a sign change across a
+// jump taller than the window is an asymptote (1/x at x=0), not a root.
+function calcFindFeatures(win) {
+  const out = [];
+  const spanY = win.y_max - win.y_min;
+  const jumpLimit = spanY * 4;
+  const N = 800;
+  const dx = (win.x_max - win.x_min) / N;
+
+  const inWindow = (p) => p.x >= win.x_min && p.x <= win.x_max && p.y >= win.y_min && p.y <= win.y_max;
+  const dedupe = (p) => !out.some((q) => Math.abs(q.x - p.x) < 1e-6 && Math.abs(q.y - p.y) < 1e-6);
+
+  const bisect = (g, a, b) => {
+    let lo = a, hi = b, vlo = g(a);
+    for (let k = 0; k < 60; k++) {
+      const mid = (lo + hi) / 2;
+      const vm = g(mid);
+      if (!isFinite(vm)) return (lo + hi) / 2;
+      if ((vlo < 0) !== (vm < 0)) hi = mid; else { lo = mid; vlo = vm; }
+    }
+    return (lo + hi) / 2;
+  };
+
+  // Golden-section minimum of -h over [a, b]; h is assumed unimodal here.
+  const refineMin = (h, a, b) => {
+    const phi = (Math.sqrt(5) - 1) / 2;
+    let lo = a, hi = b;
+    let c = hi - phi * (hi - lo), d = lo + phi * (hi - lo);
+    let fc = h(c), fd = h(d);
+    for (let k = 0; k < 80 && hi - lo > 1e-10; k++) {
+      if (fc < fd) { hi = d; d = c; fd = fc; c = hi - phi * (hi - lo); fc = h(c); }
+      else { lo = c; c = d; fc = fd; d = lo + phi * (hi - lo); fd = h(d); }
+    }
+    return (lo + hi) / 2;
+  };
+
+  const fns = [];
+  const curveOnly = []; // implicit curves take part in intersections only
+  calcItems.forEach((item) => {
+    if (!item.visible) return;
+    if (item.kind === 'curve' && item.branches) { curveOnly.push(item); return; }
+    if (item.kind !== 'fn' || !item.fn) return;
+    const f = item.fn;
+    let ys;
+    try { ys = calcSample(f, win, N); } catch (e) { return; }
+    fns.push({ f: f, ys: ys, item: item, color: item.color });
+
+    // x-intercepts and local extrema from adjacent samples.
+    for (let i = 0; i < N; i++) {
+      const p0 = ys[i], p1 = ys[i + 1];
+      if (!isFinite(p0.y) || !isFinite(p1.y)) continue;
+      if (Math.abs(p1.y - p0.y) > jumpLimit) continue;   // asymptote between samples
+
+      // Root: sign change -> bisect.
+      if ((p0.y < 0) !== (p1.y < 0)) {
+        const rx = bisect(f, p0.x, p1.x);
+        const p = { x: rx, y: 0, type: 'intercept', color: item.color };
+        if (inWindow(p) && dedupe(p)) out.push(p);
+      }
+      // Extremum: the middle sample beats both neighbours; then refine the x with a
+      // golden-section search so the reported value is not grid-quantised.
+      if (i > 0) {
+        const pm = ys[i - 1];
+        if (isFinite(pm.y) && Math.abs(p0.y - pm.y) <= jumpLimit) {
+          const isMax = p0.y > pm.y && p0.y >= p1.y;
+          const isMin = p0.y < pm.y && p0.y <= p1.y;
+          if ((isMax || isMin) && Math.abs(p0.y - pm.y) > 1e-9) {
+            const a = pm.x, b = p1.x;
+            const rx = refineMin(isMax ? (x) => -f(x) : f, a, b);
+            let ry;
+            try { ry = f(rx); } catch (e) { ry = NaN; }
+            // Near-asymptote brackets are not unimodal; golden-section can then
+            // land on the blow-up. Reject anything that leaves the sample bracket.
+            const span = Math.max(Math.abs(pm.y), Math.abs(p0.y), Math.abs(p1.y));
+            if (isFinite(ry) && Math.abs(ry - p0.y) <= span + 1e-9) {
+              const p = { x: rx, y: ry, type: isMax ? 'max' : 'min', color: item.color };
+              if (inWindow(p) && dedupe(p)) out.push(p);
+            }
+          }
+        }
+      }
+    }
+
+    // y-intercept: f(0) when 0 is inside the window.
+    if (win.x_min <= 0 && win.x_max >= 0) {
+      let y0;
+      try { y0 = f(0); } catch (e) { y0 = NaN; }
+      if (isFinite(y0)) {
+        const p = { x: 0, y: y0, type: 'intercept', color: item.color };
+        if (inWindow(p) && dedupe(p)) out.push(p);
+      }
+    }
+  });
+
+  // Evaluate the implicit curve at (x, y) for intersection hunting: pick the
+  // branch whose y is closest to the fn's value. Pure/stateless so the coarse
+  // scan and the bisection refinement always see the same function.
+  const curveF = (item) => (x, y) => {
+    let br;
+    try { br = item.branches(x); } catch (e) { return NaN; }
+    if (!br || !br.length) return NaN;
+    let best = br[0], bd = Infinity;
+    for (let k = 0; k < br.length; k++) {
+      const dd = Math.abs(br[k].y - (isFinite(y) ? y : 0));
+      if (dd < bd) { bd = dd; best = br[k]; }
+    }
+    return best.y;
+  };
+
+  // Pairwise intersections.
+  for (let a = 0; a < fns.length; a++) {
+    for (let b = a + 1; b < fns.length; b++) {
+      const fa = fns[a].f, fb = fns[b].f;
+      const d = (x) => {
+        let u, v;
+        try { u = fa(x); v = fb(x); } catch (e) { return NaN; }
+        if (!isFinite(u) || !isFinite(v)) return NaN;
+        return u - v;
+      };
+      let prev = d(win.x_min), prevX = win.x_min;
+      for (let i = 1; i <= N; i++) {
+        const x = win.x_min + dx * i;
+        const cur = d(x);
+        if (isFinite(prev) && isFinite(cur) && (prev < 0) !== (cur < 0) && Math.abs(cur - prev) <= jumpLimit) {
+          const rx = bisect(d, prevX, x);
+          let ry;
+          try { ry = fa(rx); } catch (e) { ry = NaN; }
+          if (isFinite(ry)) {
+            const p = { x: rx, y: ry, type: 'intersect', color: fns[a].color || '#111111' };
+            if (inWindow(p) && dedupe(p)) out.push(p);
+          }
+        }
+        prev = cur; prevX = x;
+      }
+    }
+    // fn vs implicit curve: compare f(x) with each branch value at the curve's
+    // predicted y, using the sample-based y as the branch selector.
+    for (let k = 0; k < curveOnly.length; k++) {
+      const item = curveOnly[k];
+      const fa = fns[a].f;
+      const fc = curveF(item);
+      // Initial difference at the left edge, using the fn's own value there.
+      let y0;
+      try { y0 = fa(win.x_min); } catch (e) { y0 = NaN; }
+      // Rough pass: where does f(x) cross either branch? Both the coarse scan
+      // and the refinement use a stateless selector, so they always agree; the
+      // jumpLimit guard keeps branch switches (e.g. a circle's |y| gap) from
+      // faking a sign change.
+      const diffAt = (t, fu) => {
+        let v;
+        try { v = fc(t, fu); } catch (e) { v = NaN; }
+        if (!isFinite(fu) || !isFinite(v)) return NaN;
+        return fu - v;
+      };
+      let prev = diffAt(win.x_min, y0), prevX = win.x_min;
+      for (let i = 1; i <= N; i++) {
+        const x = win.x_min + dx * i;
+        let u;
+        try { u = fa(x); } catch (e) { u = NaN; }
+        const cur = diffAt(x, u);
+        if (isFinite(prev) && (prev < 0) !== (cur < 0) && Math.abs(cur - prev) <= jumpLimit) {
+          const rx = bisect((t) => {
+            let uu;
+            try { uu = fa(t); } catch (e) { uu = NaN; }
+            return diffAt(t, uu);
+          }, prevX, x);
+          let ry;
+          try { ry = fa(rx); } catch (e) { ry = NaN; }
+          if (isFinite(ry)) {
+            const p = { x: rx, y: ry, type: 'intersect', color: fns[a].color || '#111111' };
+            if (inWindow(p) && dedupe(p)) out.push(p);
+          }
+        }
+        prev = cur; prevX = x;
+      }
+    }
+  }
+  return out;
+}
+
 function drawCalcGraph() {
   const canvas = $('calcGraph');
   if (!canvas || !calcView) return;
@@ -3441,12 +3992,65 @@ function drawCalcGraph() {
     ctx.fillText(fmt(gy), Math.min(cssW - 34, Math.max(2, px(0) + 4)), py(gy) - 3);
   }
 
+  // Non-function items first: vertical lines and single points.
+  calcItems.forEach((item) => {
+    if (!item.visible) return;
+    if (item.kind === 'vertical') {
+      ctx.strokeStyle = item.color;
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(px(item.xv), 0);
+      ctx.lineTo(px(item.xv), cssH);
+      ctx.stroke();
+    } else if (item.kind === 'point') {
+      ctx.beginPath();
+      ctx.arc(px(item.pxv), py(item.pyv), 5, 0, Math.PI * 2);
+      ctx.fillStyle = item.color;
+      ctx.fill();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+  });
+
   // One curve per visible, valid item. A broken item is skipped silently; the
   // others keep plotting.
   const N = Math.max(200, Math.min(1600, Math.round(cssW * 2)));
   const jumpLimit = spanY * 4;
   calcItems.forEach((item) => {
-    if (!item.visible || !item.fn) return;
+    if (!item.visible) return;
+
+    // Implicit curve (e.g. x^2 + y^2 = 9): solve for y across the window and draw
+    // each branch on its own path. Joining the branches would draw a chord straight
+    // through the middle of a circle.
+    if (item.kind === 'curve' && item.branches) {
+      ctx.strokeStyle = item.color;
+      ctx.lineWidth = 2.5;
+      ctx.lineJoin = 'round';
+      // Roots come back sorted by y, so index 0 is always the lowest branch at that
+      // x. Collecting by index keeps the halves of a circle in separate paths.
+      const tracks = [];
+      for (let i = 0; i <= N; i++) {
+        const x = xMin + spanX * i / N;
+        let roots;
+        try { roots = item.branches(x); } catch (e) { roots = null; }
+        if (!roots || !roots.length) continue;
+        for (let b = 0; b < roots.length; b++) {
+          if (!tracks[b]) tracks[b] = [];
+          tracks[b].push({ x: x, y: roots[b].y });
+        }
+      }
+      tracks.forEach((track) => {
+        if (!track || track.length < 2) return;
+        ctx.beginPath();
+        ctx.moveTo(px(track[0].x), py(track[0].y));
+        for (let i = 1; i < track.length; i++) ctx.lineTo(px(track[i].x), py(track[i].y));
+        ctx.stroke();
+      });
+      return;
+    }
+
+    if (!item.fn) return;
     const pts = calcSample(item.fn, { x_min: xMin, x_max: xMax }, N);
     ctx.strokeStyle = item.color;
     ctx.lineWidth = 2.5;
@@ -3467,6 +4071,27 @@ function drawCalcGraph() {
     }
     if (started) ctx.stroke();
   });
+
+  // Special points: intercepts, extrema and intersections get a dot each.
+  // calcFeatures stores their screen positions so a click can show (x, y).
+  calcFeatures = [];
+  try {
+    const feats = calcFindFeatures(win);
+    feats.forEach((p) => {
+      const X = px(p.x), Y = py(p.y);
+      ctx.beginPath();
+      ctx.arc(X, Y, 4.5, 0, Math.PI * 2);
+      ctx.fillStyle = p.color || '#111111';
+      ctx.fill();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      calcFeatures.push({ x: p.x, y: p.y, type: p.type, sx: X, sy: Y });
+    });
+  } catch (e) { calcFeatures = []; }
+
+  // Open tooltip follows its point across redraws.
+  if (calcTip) calcPlaceTip();
 
   // Hover readout uses the first visible, plottable function.
   const hoverItem = calcItems.find((it) => it.visible && it.fn);
@@ -3586,6 +4211,7 @@ function calcRenderList() {
     }
     box.appendChild(row);
   });
+  calcRenderSliders();
 }
 
 function calcAddItem(expr) {
@@ -3630,6 +4256,74 @@ function calcRenderPresets() {
   });
 }
 
+// ---- Math keyboard ----
+// Inserts text at the caret of the focused expression input (or the last row's
+// input when nothing is focused), then triggers the usual input pipeline.
+function calcInsertAtCursor(input, text) {
+  const start = input.selectionStart != null ? input.selectionStart : input.value.length;
+  const end = input.selectionEnd != null ? input.selectionEnd : input.value.length;
+  input.value = input.value.slice(0, start) + text + input.value.slice(end);
+  const caret = start + text.length;
+  input.setSelectionRange(caret, caret);
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+function calcRenderKeyboard() {
+  const box = $('calcKbd');
+  if (!box) return;
+  box.innerHTML = '';
+  const KEYS = [
+    { label: 'x', text: 'x' }, { label: 'y', text: 'y' }, { label: '^', text: '^' },
+    { label: '√', text: 'sqrt(' }, { label: 'π', text: 'pi' },
+    { label: 'sin', text: 'sin(' }, { label: 'cos', text: 'cos(' }, { label: 'tan', text: 'tan(' },
+    { label: 'ln', text: 'ln(' }, { label: '(', text: '(' }, { label: ')', text: ')' }
+  ];
+  KEYS.forEach((k) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = k.label;
+    // preventDefault on mousedown keeps the input focused, so the caret stays.
+    b.addEventListener('mousedown', (e) => e.preventDefault());
+    b.addEventListener('click', () => {
+      let input = document.activeElement;
+      if (!input || !input.classList || !input.classList.contains('calc-row-input')) {
+        const inputs = document.querySelectorAll('#calcExprs .calc-row-input');
+        input = inputs[inputs.length - 1];
+        if (input) { input.focus(); const L = input.value.length; input.setSelectionRange(L, L); }
+      }
+      if (input) calcInsertAtCursor(input, k.text);
+    });
+    box.appendChild(b);
+  });
+}
+
+// Tooltip showing the (x, y) of a clicked special point. Positions are css
+// pixels relative to the canvas; the tip lives inside .canvas-wrap, so the
+// canvas's offset inside the padded wrap is added when placing it.
+function calcPlaceTip() {
+  const tip = $('calcPointTip');
+  const canvas = $('calcGraph');
+  if (!tip || !canvas || !calcTip) return;
+  tip.style.left = (canvas.offsetLeft + calcTip.px) + 'px';
+  tip.style.top = (canvas.offsetTop + calcTip.py) + 'px';
+}
+
+function calcShowTip(sx, sy, p) {
+  const tip = $('calcPointTip');
+  if (!tip) return;
+  const r2 = (v) => Math.round(v * 100) / 100;
+  tip.textContent = '(' + r2(p.x) + ', ' + r2(p.y) + ')';
+  tip.hidden = false;
+  calcTip = { px: sx, py: sy };
+  calcPlaceTip();
+}
+
+function calcHideTip() {
+  const tip = $('calcPointTip');
+  if (tip) tip.hidden = true;
+  calcTip = null;
+}
+
 function attachCalcInteraction() {
   const canvas = $('calcGraph');
   if (!canvas) return;
@@ -3637,6 +4331,7 @@ function attachCalcInteraction() {
   canvas.addEventListener('mousemove', (e) => {
     if (!calcView) return;
     if (calcDrag) {
+      if (Math.hypot(e.clientX - calcDrag.startX, e.clientY - calcDrag.startY) > 4) calcDragMoved = true;
       const rect = canvas.getBoundingClientRect();
       const win = calcWindow();
       const dx = (e.clientX - calcDrag.startX) / rect.width * (calcDrag.view.x_max - calcDrag.view.x_min);
@@ -3652,19 +4347,43 @@ function attachCalcInteraction() {
     calcChanged();
   });
 
-  canvas.addEventListener('mouseleave', () => {
+  // Touch taps synthesize a mouseleave right after the tap; hiding the tooltip
+  // there would make "(x, y)" unreadable on touch devices, so only a genuine
+  // mouse pointer leaves dismiss it.
+  canvas.addEventListener('mouseleave', (e) => {
+    if (calcTouch) return;
+    if (e && e.pointerType && e.pointerType !== 'mouse') return;
     if (calcHover) { calcHover = null; calcChanged(); }
+    calcHideTip();
   });
 
   canvas.addEventListener('mousedown', (e) => {
     if (!calcView) return;
     e.preventDefault();
     calcDrag = { startX: e.clientX, startY: e.clientY, view: Object.assign({}, calcView) };
+    calcDragMoved = false;
     canvas.style.cursor = 'grabbing';
   });
 
   window.addEventListener('mouseup', () => {
     if (calcDrag) { calcDrag = null; const c = $('calcGraph'); if (c) c.style.cursor = 'crosshair'; }
+  });
+
+  // A click that did not drag: show (x, y) for the nearest special point.
+  canvas.addEventListener('click', (e) => {
+    if (calcDragMoved) { calcDragMoved = false; return; }
+    const rect = canvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+    let best = null, bestD = 10; // 10 css px hit radius
+    calcFeatures.forEach((p) => {
+      const d = Math.hypot(p.sx - mx, p.sy - my);
+      if (d < bestD) { bestD = d; best = p; }
+    });
+    if (best) {
+      calcShowTip(best.sx, best.sy, best);
+    } else {
+      calcHideTip();
+    }
   });
 
   canvas.addEventListener('wheel', (e) => {
@@ -3739,6 +4458,7 @@ function attachCalcInteraction() {
 
 (function initCalculator() {
   calcRenderPresets();
+  calcRenderKeyboard();
   calcResetView();
   attachCalcInteraction();
 
