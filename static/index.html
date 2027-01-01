@@ -741,6 +741,7 @@ let examTimer = null;     // setInterval handle for the countdown
 let examAnswered = 0;     // questions answered so far in the running exam
 let profileEpoch = 0;     // bumped on profile switch; stale renders from older epochs are dropped
 let savedKeys = new Set();     // "topic|prompt|answer" of the profile's saved questions (star state cache)
+let savedItemsAll = [];        // full saved-question list (for the matching-pool size behind /api/saved/next retries)
 let savedPracticeMode = false; // true while a saved question is on screen for re-practice
 let savedPracticeQ = null;     // {id, prompt, topic, difficulty} of the current practice-saved question
 let savedAnswered = false;     // true once the current saved question has been graded; blocks a second submit
@@ -1553,8 +1554,21 @@ async function refreshSavedCache() {
     const data = await res.json();
     if (e !== profileEpoch) return;
     savedKeys = new Set((data.items || []).map(savedKeyOf));
+    savedItemsAll = data.items || [];   // full list, kept for the pool-size lookup below
   } catch { /* keep the previous cache */ }
   updateSaveBtn();
+}
+
+// How many saved questions match the panel's current filters (what /api/saved/next
+// draws from). The panel itself is server-filtered, but refreshSaved's results are
+// not stored, so count client-side from the full saved list. Unknown filter values
+// count as matching so the caller can never wrongly conclude the pool is a single
+// question when it might not be.
+function savedMatchingPoolSize() {
+  const t = $('savedTopicFilter').value;
+  const d = $('savedDiffFilter').value;
+  if (!t && !d) return savedItemsAll.length;
+  return savedItemsAll.filter(it => (!t || it.topic === t) && (!d || it.difficulty === d)).length;
 }
 
 // The ☆ button only makes sense for a fresh practice/review question.
@@ -1598,6 +1612,7 @@ $('saveBtn').addEventListener('click', async () => {
     showToast('Could not reach the server');
   } finally {
     updateSaveBtn();
+    refreshSavedCache();   // keep savedItemsAll in sync (pool size behind the retry cap)
     refreshSaved();
   }
 });
@@ -1689,6 +1704,7 @@ function buildSavedRow(item) {
       savedKeys.delete(savedKeyOf(item));
       updateSaveBtn();
     } catch { /* panel refresh below reports server trouble */ }
+    refreshSavedCache();   // keep savedItemsAll in sync (pool size behind the retry cap)
     refreshSaved();
   });
   q.appendChild(left);
@@ -1788,8 +1804,10 @@ function applySavedPracticeChrome(on) {
   $('explainBtn').style.display = on ? 'none' : '';
   $('savedPracticeActions').style.display = 'none';
   // Re-arm Next: a round that ran out of matching questions disables it, and
-  // that state must not survive into the next session.
+  // that state must not survive into the next session. Next is also hidden until
+  // the current question is graded — Exit (same row) must always stay visible.
   $('savedNextBtn').disabled = false;
+  $('savedNextBtn').style.display = 'none';
 }
 
 async function startSavedPractice() {
@@ -1813,9 +1831,10 @@ async function startSavedPractice() {
     $('feedback').textContent = ''; $('feedback').className = 'feedback';
     hideVisual();
     applySavedPracticeChrome(true);
-    // Exit must be reachable before answering; Next only appears useful after
-    // grading, so keep it disabled until the answer is submitted.
+    // Exit must be reachable before answering; Next is fully hidden until the
+    // answer is submitted, so it cannot tempt a click before grading.
     $('savedNextBtn').disabled = true;
+    $('savedNextBtn').style.display = 'none';
     $('savedPracticeActions').style.display = '';
     savedLastQId = q.id ?? null;   // baseline so Next never repeats the opening question
     setMath($('equation'), q.prompt);
@@ -1862,6 +1881,7 @@ async function submitSavedAnswer(num) {
     savedAnswered = true;
     $('answer').value = '';
     $('savedNextBtn').disabled = false;
+    $('savedNextBtn').style.display = '';
     $('savedPracticeActions').style.display = '';
   } catch {
     // Server trouble must not strand the user: re-enable Check answer (with the
@@ -1880,24 +1900,29 @@ async function nextSavedQuestion() {
   // Reset the per-question state before fetching, so a failed fetch leaves the
   // screen clean rather than showing a stale graded question.
   savedAnswered = false;
-  // Keep the row visible (Exit reachable, Next disabled until graded): hiding it
-  // would strand the user on a fetch failure with no way back out.
+  // Keep the row visible (Exit reachable, Next hidden until the new question is
+  // graded): hiding the row itself would strand the user on a fetch failure.
   $('savedNextBtn').disabled = true;
+  $('savedNextBtn').style.display = 'none';
   $('savedPracticeActions').style.display = '';
   $('feedback').textContent = ''; $('feedback').className = 'feedback';
   $('submitBtn').disabled = true;
   try {
     // With 2+ matching questions, never serve the same one twice in a row:
     // retry a bounded number of times if the server returns savedLastQId again.
-    // With a single saved question the server can only return it, so accept it.
+    // With a single saved question the server can only return it, so retrying is
+    // pointless — cap attempts at 2 so one Next click costs at most 2 requests.
+    // (Unknown pool size → stay conservative with the old 20-attempt bound.)
+    const poolSize = savedMatchingPoolSize();
+    const maxAttempts = poolSize > 1 ? 20 : (poolSize === 1 ? 2 : 20);
     let data = null;
     let res = null;
-    for (let attempt = 0; attempt < 20; attempt++) {
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
       res = await apiFetch(savedNextUrl());
       if (res.status === 404) break;
       data = await res.json();
       if (!data.question || data.question.id !== savedLastQId) break;
-      if (attempt === 19) break;   // only one question (or server stuck): accept it
+      if (attempt === maxAttempts - 1) break;   // pool exhausted (or server stuck): accept it
     }
     // Running out of questions (or an empty filter result) is a message, not an
     // exit: the user chooses when to leave practice-saved. Keep the Exit button
@@ -1918,6 +1943,7 @@ async function nextSavedQuestion() {
       $('saveBtn').style.display = '';
       $('explainBtn').style.display = '';
       $('savedNextBtn').disabled = true;
+      $('savedNextBtn').style.display = 'none';
       $('savedPracticeActions').style.display = '';
       return;
     }
@@ -1932,7 +1958,8 @@ async function nextSavedQuestion() {
     meta.textContent = savedTopicLabel(savedPracticeQ.topic) + ' · ' + savedPracticeQ.difficulty + ' — saved question';
     $('equation').prepend(meta);
     $('submitBtn').disabled = false;
-    $('savedNextBtn').disabled = true;   // Next again only after this one is graded
+    $('savedNextBtn').disabled = true;   // Next stays hidden until this one is graded
+    $('savedNextBtn').style.display = 'none';
     $('savedPracticeActions').style.display = '';
     $('answer').focus();
   } catch {
@@ -1946,6 +1973,7 @@ async function nextSavedQuestion() {
     $('feedback').className = 'feedback bad';
     savedAnswered = true;
     $('savedNextBtn').disabled = false;
+    $('savedNextBtn').style.display = '';   // old question is still on screen, graded — allow retry
     $('submitBtn').disabled = true;
     $('savedPracticeActions').style.display = '';
   }
