@@ -2,10 +2,10 @@ use std::sync::Arc;
 
 use axum::{
     body::Body,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::{delete, get, patch, post},
+    routing::{get, patch, post},
     Json, Router,
 };
 use llm::Chunk;
@@ -129,6 +129,233 @@ struct ChatReq {
 struct ChatResp {
     answer: String,
     source: &'static str,
+}
+
+#[derive(Deserialize)]
+struct SaveToggleReq {
+    topic: Option<String>,
+    difficulty: Option<String>,
+    prompt: String,
+    answer: i64,
+}
+
+#[derive(Deserialize)]
+struct SaveNoteReq {
+    note: Option<String>,
+}
+
+/// Query filters for GET /api/saved.
+#[derive(Deserialize)]
+struct SaveFilter {
+    topic: Option<String>,
+    difficulty: Option<String>,
+}
+
+/// POST /api/saved — toggle a question on the profile's saved list.
+/// Returns the saved row when it was added, null when it was removed.
+async fn saved_toggle(
+    headers: axum::http::HeaderMap,
+    State(state): State<AppState>,
+    Json(req): Json<SaveToggleReq>,
+) -> axum::response::Response {
+    let profile_id = match resolve_profile(&headers, &state.db).await {
+        Ok(id) => id,
+        Err((status, body)) => return (status, body).into_response(),
+    };
+    let topic = req.topic.as_deref().unwrap_or("algebra");
+    if Topic::parse(topic).is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "unknown topic"})),
+        )
+            .into_response();
+    }
+    let difficulty = req.difficulty.as_deref().unwrap_or("easy");
+    if Difficulty::parse(difficulty).is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "unknown difficulty"})),
+        )
+            .into_response();
+    }
+    match state
+        .db
+        .toggle_save(profile_id, topic, difficulty, &req.prompt, req.answer)
+        .await
+    {
+        Ok(row) => Json(serde_json::json!({
+            "saved": row.is_some(),
+            "question": row,
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+/// GET /api/saved?topic=..&difficulty=.. — list the profile's saved questions.
+async fn saved_list(
+    headers: axum::http::HeaderMap,
+    State(state): State<AppState>,
+    Query(filter): Query<SaveFilter>,
+) -> axum::response::Response {
+    let profile_id = match resolve_profile(&headers, &state.db).await {
+        Ok(id) => id,
+        Err((status, body)) => return (status, body).into_response(),
+    };
+    match state
+        .db
+        .list_saves(
+            profile_id,
+            filter.topic.as_deref(),
+            filter.difficulty.as_deref(),
+        )
+        .await
+    {
+        Ok(items) => Json(serde_json::json!({"items": items})).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+/// PATCH /api/saved/{id} — set, replace or clear the note on a saved question.
+async fn saved_note(
+    headers: axum::http::HeaderMap,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(req): Json<SaveNoteReq>,
+) -> axum::response::Response {
+    let profile_id = match resolve_profile(&headers, &state.db).await {
+        Ok(id) => id,
+        Err((status, body)) => return (status, body).into_response(),
+    };
+    if let Some(note) = req.note.as_deref() {
+        if note.chars().count() > 500 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "note too long"})),
+            )
+                .into_response();
+        }
+    }
+    match state.db.set_save_note(profile_id, id, req.note.as_deref()).await {
+        Ok(Some(row)) => Json(row).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "unknown saved question"})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+/// GET /api/saved/next?topic=..&difficulty=.. — one saved question for
+/// "practice saved" mode. Honours the same filters as GET /api/saved so the
+/// practice mode only draws from what the saved panel is currently showing.
+async fn saved_next(
+    headers: axum::http::HeaderMap,
+    State(state): State<AppState>,
+    Query(filter): Query<SaveFilter>,
+) -> axum::response::Response {
+    let profile_id = match resolve_profile(&headers, &state.db).await {
+        Ok(id) => id,
+        Err((status, body)) => return (status, body).into_response(),
+    };
+    match state
+        .db
+        .list_saves(
+            profile_id,
+            filter.topic.as_deref(),
+            filter.difficulty.as_deref(),
+        )
+        .await
+    {
+        Ok(mut items) if !items.is_empty() => {
+            use rand::seq::SliceRandom;
+            let mut rng = rand::thread_rng();
+            let pick = items.choose_mut(&mut rng).unwrap();
+            Json(serde_json::json!({"question": pick})).into_response()
+        }
+        Ok(_) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "no saved questions"})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+/// POST /api/saved/answer — grade a practice-saved answer. Counts toward
+/// the profile's stats like a normal answer; does not delete the save.
+async fn saved_answer(
+    headers: axum::http::HeaderMap,
+    State(state): State<AppState>,
+    Json(req): Json<ReviewAnswerReq>,
+) -> axum::response::Response {
+    let profile_id = match resolve_profile(&headers, &state.db).await {
+        Ok(id) => id,
+        Err((status, body)) => return (status, body).into_response(),
+    };
+    let saved = match state.db.saved_by_id(profile_id, req.id).await {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "unknown saved question"})),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": e.to_string()})),
+            )
+                .into_response()
+        }
+    };
+    let correct = req.answer.fract() == 0.0 && req.answer as i64 == saved.answer;
+    let difficulty = Difficulty::parse(&saved.difficulty).unwrap_or(Difficulty::Easy);
+    if let Err(e) = state
+        .db
+        .record(
+            profile_id,
+            difficulty,
+            &saved.topic,
+            &saved.prompt,
+            saved.answer,
+            req.answer as i64,
+            correct,
+        )
+        .await
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response();
+    }
+    match state.db.stats(profile_id).await {
+        Ok(stats) => Json(serde_json::json!({"correct": correct, "stats": stats})).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
 }
 
 /// Shared topic/difficulty parsing for the new endpoints.
@@ -1281,6 +1508,10 @@ fn router(state: AppState) -> Router {
         .route("/api/exam/{id}/report", get(exam_report))
         .route("/api/profiles", get(list_profiles).post(create_profile))
         .route("/api/profiles/{id}", patch(rename_profile).delete(delete_profile_route))
+        .route("/api/saved/next", get(saved_next))
+        .route("/api/saved/answer", post(saved_answer))
+        .route("/api/saved", post(saved_toggle).get(saved_list))
+        .route("/api/saved/{id}", patch(saved_note))
         .fallback_service(ServeDir::new("static"))
         .with_state(state)
 }
@@ -1324,6 +1555,506 @@ mod tests {
     use serde_json::json;
     use sqlx::SqlitePool;
     use tower::ServiceExt;
+
+
+    /// Create a second profile via POST /api/profiles and return its id (2).
+    async fn make_profile_2(app: &axum::Router) -> i64 {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/profiles")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"name": "Saved Tester"}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 201);
+        let v: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        v["id"].as_i64().unwrap_or(2)
+    }
+
+    /// Build the app plus a second profile; returns (router, profile_id=2).
+    async fn saved_app() -> (axum::Router, i64) {
+        let app = router(test_app().await);
+        let pid = make_profile_2(&app).await;
+        (app, pid)
+    }
+
+    #[tokio::test]
+    async fn saved_toggle_round_trip_and_list_filter() {
+        let (app, _pid) = saved_app().await;
+
+        // Toggle ON.
+        let q = json!({"topic": "algebra", "difficulty": "easy", "prompt": "2+2?", "answer": 4});
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/saved")
+                    .header("content-type", "application/json")
+                    .header("x-profile-id", "2")
+                    .body(Body::from(q.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let v: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert_eq!(v["saved"], true);
+        assert_eq!(v["question"]["prompt"], "2+2?");
+        let id = v["question"]["id"].as_i64().unwrap();
+
+        // Toggle OFF removes it.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/saved")
+                    .header("content-type", "application/json")
+                    .header("x-profile-id", "2")
+                    .body(Body::from(q.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let v: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert_eq!(v["saved"], false);
+        assert!(v["question"].is_null());
+
+        // Save two more with different topic/difficulty, then filter.
+        for (topic, diff, prompt) in [
+            ("algebra", "easy", "x+1=2?"),
+            ("limits", "hard", "9*9?"),
+        ] {
+            let q = json!({"topic": topic, "difficulty": diff, "prompt": prompt, "answer": 1});
+            app.clone()
+                .oneshot(
+                    Request::post("/api/saved")
+                        .header("content-type", "application/json")
+                        .header("x-profile-id", "2")
+                        .body(Body::from(q.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+
+        // Profile 2 now has two saves; filtering by topic narrows them.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::get("/api/saved")
+                    .header("x-profile-id", "2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let v: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert_eq!(v["items"].as_array().unwrap().len(), 2);
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::get("/api/saved?topic=limits")
+                    .header("x-profile-id", "2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let v: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert_eq!(v["items"].as_array().unwrap().len(), 1);
+        assert_eq!(v["items"][0]["prompt"], "9*9?");
+
+        // Profile 1 sees nothing (same app, no x-profile-id header defaults to 1).
+        let res = app
+            .oneshot(
+                Request::get("/api/saved")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let v: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert_eq!(v["items"].as_array().unwrap().len(), 0);
+        let _ = id;
+    }
+
+    #[tokio::test]
+    async fn saved_note_length_validation_and_verbatim_storage() {
+        let (app, _pid) = saved_app().await;
+        let q = json!({"topic": "algebra", "difficulty": "easy", "prompt": "1+1?", "answer": 2});
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/saved")
+                    .header("content-type", "application/json")
+                    .header("x-profile-id", "2")
+                    .body(Body::from(q.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let v: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        let id = v["question"]["id"].as_i64().unwrap();
+
+        // >500 chars rejected.
+        let long = "x".repeat(501);
+        let res = app
+            .clone()
+            .oneshot(
+                Request::patch(format!("/api/saved/{id}"))
+                    .header("content-type", "application/json")
+                    .header("x-profile-id", "2")
+                    .body(Body::from(json!({"note": long}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 400);
+        let v: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert_eq!(v["error"], "note too long");
+
+        // HTML stored and returned verbatim.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::patch(format!("/api/saved/{id}"))
+                    .header("content-type", "application/json")
+                    .header("x-profile-id", "2")
+                    .body(Body::from(json!({"note": "<b>hi</b>"}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let v: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert_eq!(v["note"], "<b>hi</b>");
+        let items: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(app
+                .clone()
+                .oneshot(
+                    Request::get("/api/saved")
+                        .header("x-profile-id", "2")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .into_body(),
+                1 << 20)
+            .await
+            .unwrap())
+        .unwrap();
+        assert_eq!(items["items"][0]["note"], "<b>hi</b>");
+
+        // None clears.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::patch(format!("/api/saved/{id}"))
+                    .header("content-type", "application/json")
+                    .header("x-profile-id", "2")
+                    .body(Body::from(json!({"note": null}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let v: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert!(v["note"].is_null());
+
+        // Unknown id -> 404.
+        let res = app
+            .oneshot(
+                Request::patch("/api/saved/99999")
+                    .header("content-type", "application/json")
+                    .header("x-profile-id", "2")
+                    .body(Body::from(json!({"note": "yo"}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 404);
+    }
+
+    #[tokio::test]
+    async fn saved_next_404_when_empty_and_serves_saved_question() {
+        let (app, _pid) = saved_app().await;
+        let res = app
+            .clone()
+            .oneshot(
+                Request::get("/api/saved/next")
+                    .header("x-profile-id", "2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 404);
+        let v: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert_eq!(v["error"], "no saved questions");
+
+        let q = json!({"topic": "algebra", "difficulty": "easy", "prompt": "3+3?", "answer": 6});
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/saved")
+                    .header("content-type", "application/json")
+                    .header("x-profile-id", "2")
+                    .body(Body::from(q.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let v: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        let id = v["question"]["id"].as_i64().unwrap();
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::get("/api/saved/next")
+                    .header("x-profile-id", "2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let v: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert_eq!(v["question"]["id"].as_i64().unwrap(), id);
+        assert_eq!(v["question"]["prompt"], "3+3?");
+    }
+
+    #[tokio::test]
+    async fn saved_next_honours_topic_and_difficulty_filters() {
+        let (app, _pid) = saved_app().await;
+        let seed = |app: axum::Router, q: serde_json::Value| async move {
+            let res = app
+                .oneshot(
+                    Request::post("/api/saved")
+                        .header("content-type", "application/json")
+                        .header("x-profile-id", "2")
+                        .body(Body::from(q.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let v: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap(),
+            )
+            .unwrap();
+            v["question"]["id"].as_i64().unwrap()
+        };
+        let algebra_id = seed(
+            app.clone(),
+            json!({"topic": "algebra", "difficulty": "easy", "prompt": "3+3?", "answer": 6}),
+        )
+        .await;
+        let trig_id = seed(
+            app.clone(),
+            json!({"topic": "trig", "difficulty": "hard", "prompt": "sin^2(x)+cos^2(x)?", "answer": 1}),
+        )
+        .await;
+
+        // A topic filter picks only from that topic.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::get("/api/saved/next?topic=trig")
+                    .header("x-profile-id", "2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let v: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert_eq!(v["question"]["id"].as_i64().unwrap(), trig_id);
+        assert_eq!(v["question"]["topic"], "trig");
+
+        // A topic filter alone narrows to that topic.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::get("/api/saved/next?topic=algebra")
+                    .header("x-profile-id", "2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let v: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert_eq!(v["question"]["id"].as_i64().unwrap(), algebra_id);
+
+        // Topic plus a matching difficulty succeeds.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::get("/api/saved/next?topic=algebra&difficulty=easy")
+                    .header("x-profile-id", "2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+
+        // A filter that matches nothing -> 404, not an arbitrary question.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::get("/api/saved/next?topic=trig&difficulty=easy")
+                    .header("x-profile-id", "2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 404);
+        let v: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert_eq!(v["error"], "no saved questions");
+    }
+
+    #[tokio::test]
+    async fn saved_answer_grades_and_increments_stats() {
+        let (app, _pid) = saved_app().await;
+        let q = json!({"topic": "algebra", "difficulty": "easy", "prompt": "5+5?", "answer": 10});
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/saved")
+                    .header("content-type", "application/json")
+                    .header("x-profile-id", "2")
+                    .body(Body::from(q.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let v: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        let id = v["question"]["id"].as_i64().unwrap();
+
+        let stats_total = |app: axum::Router| async move {
+            let res = app
+                .oneshot(
+                    Request::get("/api/stats")
+                        .header("x-profile-id", "2")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let v: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap(),
+            )
+            .unwrap();
+            v["total"].as_i64().unwrap()
+        };
+        let before = stats_total(app.clone()).await;
+
+        // Correct answer.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/saved/answer")
+                    .header("content-type", "application/json")
+                    .header("x-profile-id", "2")
+                    .body(Body::from(json!({"id": id, "answer": 10}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let v: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert_eq!(v["correct"], true);
+
+        // Wrong answer.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/saved/answer")
+                    .header("content-type", "application/json")
+                    .header("x-profile-id", "2")
+                    .body(Body::from(json!({"id": id, "answer": 11}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let v: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert_eq!(v["correct"], false);
+
+        assert_eq!(stats_total(app.clone()).await, before + 2);
+
+        // Save is NOT deleted by answering.
+        let items: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(app
+                .clone()
+                .oneshot(
+                    Request::get("/api/saved")
+                        .header("x-profile-id", "2")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .into_body(),
+                1 << 20)
+            .await
+            .unwrap())
+        .unwrap();
+        assert_eq!(items["items"].as_array().unwrap().len(), 1);
+
+        // Unknown id -> 404.
+        let res = app
+            .oneshot(
+                Request::post("/api/saved/answer")
+                    .header("content-type", "application/json")
+                    .header("x-profile-id", "2")
+                    .body(Body::from(json!({"id": 99999, "answer": 1}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 404);
+    }
 
     pub(super) async fn test_app() -> AppState {
         let db = Db::open("sqlite::memory:").await.unwrap();
@@ -1869,7 +2600,7 @@ mod tests {
         .unwrap();
 
         let topics = body["by_topic"].as_array().unwrap();
-        // "geometry" has no attempts and must be absent.
+        // "trig" has no attempts and must be absent.
         assert_eq!(topics.len(), 2);
         assert_eq!(topics[0]["topic"], "algebra");
         assert_eq!(topics[0]["total"], 3);

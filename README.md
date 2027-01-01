@@ -25,6 +25,7 @@ Offline algebra & calculus practice web app for students, with a built-in **Nanb
 | 🔢 Visual math rendering | LaTeX notation rendered visually with KaTeX, XSS-safe |
 | 📴 Fully offline | No CDN, no telemetry; works on a disconnected machine |
 | 👨‍🎓 Multiple student profiles | Create, rename and delete profiles; stats, review queue and past exams are tracked per profile. Requests carry an `X-Profile-Id` header (defaults to profile 1). |
+| ⭐ Saved questions | Tap ☆ on any practice question to save it (tap again to remove). Per-profile saved list with topic/difficulty filters, 500-char notes (stored and shown verbatim, XSS-safe), and a "Practice saved" mode that re-practices saved questions with answers counting toward normal stats. The star and saved panel are hidden during exams. |
 
 All question answers are **integers**, which keeps grading simple and unambiguous.
 
@@ -142,6 +143,11 @@ All request/response bodies are JSON. Static frontend files are served from `sta
 | POST | `/api/profiles` | `{"name": "..."}` (1–30 chars) | Create a profile; returns 409 if the name already exists, 400 if `name` is missing |
 | PATCH | `/api/profiles/{id}` | `{"name": "..."}` (1–30 chars) | Rename a profile; returns 409 on duplicate, 400 on missing name |
 | DELETE | `/api/profiles/{id}` | — | Delete a profile; profile 1 cannot be deleted |
+| POST | `/api/saved` | `{"topic", "difficulty", "prompt", "answer"}` | Toggle a question's saved state for the profile; returns `{"question", "saved"}` |
+| GET | `/api/saved` | — (query: `topic?`, `difficulty?`) | List the profile's saved questions; returns `{"items": [{id, topic, difficulty, prompt, note}]}` |
+| PATCH | `/api/saved/{id}` | `{"note"}` (≤500 chars, or `null` to clear) | Set/clear a saved question's note; returns 400 when too long, 404 when unknown |
+| GET | `/api/saved/next` | — | Next saved question to re-practice; returns `{"question"}`, or 404 when nothing is saved |
+| POST | `/api/saved/answer` | `{"id", "answer"}` | Grade a saved-practice answer and record it to stats; returns `{"correct", "stats"}` |
 
 All data endpoints accept an optional `X-Profile-Id` request header to scope data to a specific profile. When the header is missing the request defaults to profile 1. A non-numeric value returns **400**; a numeric but unknown profile ID returns **404**.
 

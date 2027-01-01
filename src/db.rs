@@ -189,6 +189,25 @@ impl Db {
             }
         }
 
+        // Saved questions: questions the student starred. Stored per profile;
+        // each question appears at most once per profile. Brand-new table, so
+        // plain CREATE TABLE IF NOT EXISTS keeps old databases working.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS saved_questions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                profile_id INTEGER NOT NULL,
+                topic TEXT NOT NULL,
+                difficulty TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                answer INTEGER NOT NULL,
+                note TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE (profile_id, prompt, answer)
+            )",
+        )
+        .execute(&pool)
+        .await?;
+
         // The review queue used to be unique on (prompt, answer) only. Rebuild it
         // so the same card can exist once per profile. Copying `id` explicitly
         // keeps ids stable; box/due are copied untouched. Done only when the
@@ -990,6 +1009,131 @@ mod tests {
         // The other six days have no attempts.
         assert!(history[..6].iter().all(|d| d.total == 0 && d.correct == 0));
     }
+
+    #[tokio::test]
+    async fn toggle_save_on_off_on() {
+        let db = Db::open("sqlite::memory:").await.unwrap();
+        let saved = db
+            .toggle_save(1, "algebra", "easy", "2+2", 4)
+            .await
+            .unwrap();
+        assert!(saved.is_some());
+        assert_eq!(saved.as_ref().unwrap().topic, "algebra");
+        assert!(saved.as_ref().unwrap().note.is_none());
+
+        // Toggling again removes it.
+        let removed = db
+            .toggle_save(1, "algebra", "easy", "2+2", 4)
+            .await
+            .unwrap();
+        assert!(removed.is_none());
+        assert!(db.list_saves(1, None, None).await.unwrap().is_empty());
+
+        // Toggling once more re-adds it.
+        let again = db
+            .toggle_save(1, "algebra", "easy", "2+2", 4)
+            .await
+            .unwrap();
+        assert!(again.is_some());
+        assert_eq!(db.list_saves(1, None, None).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn list_saves_filters_by_topic_and_difficulty() {
+        let db = Db::open("sqlite::memory:").await.unwrap();
+        db.toggle_save(1, "algebra", "easy", "2+2", 4).await.unwrap();
+        db.toggle_save(1, "algebra", "hard", "x*x", 16).await.unwrap();
+        db.toggle_save(1, "geometry", "easy", "3+3", 6).await.unwrap();
+
+        let all = db.list_saves(1, None, None).await.unwrap();
+        assert_eq!(all.len(), 3);
+
+        let algebra = db.list_saves(1, Some("algebra"), None).await.unwrap();
+        assert_eq!(algebra.len(), 2);
+
+        let easy = db.list_saves(1, None, Some("easy")).await.unwrap();
+        assert_eq!(easy.len(), 2);
+
+        let both = db
+            .list_saves(1, Some("algebra"), Some("hard"))
+            .await
+            .unwrap();
+        assert_eq!(both.len(), 1);
+        assert_eq!(both[0].prompt, "x*x");
+    }
+
+    #[tokio::test]
+    async fn set_save_note_set_update_clear() {
+        let db = Db::open("sqlite::memory:").await.unwrap();
+        let saved = db
+            .toggle_save(1, "algebra", "easy", "2+2", 4)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let noted = db
+            .set_save_note(1, saved.id, Some("remember this"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(noted.note.as_deref(), Some("remember this"));
+
+        let updated = db
+            .set_save_note(1, saved.id, Some("updated"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.note.as_deref(), Some("updated"));
+
+        let cleared = db
+            .set_save_note(1, saved.id, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(cleared.note.is_none());
+
+        // Unknown id or wrong profile returns None.
+        assert!(db.set_save_note(1, 999, Some("x")).await.unwrap().is_none());
+        assert!(db.set_save_note(2, saved.id, Some("x")).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn saves_are_isolated_between_profiles() {
+        let db = Db::open("sqlite::memory:").await.unwrap();
+        db.toggle_save(1, "algebra", "easy", "2+2", 4).await.unwrap();
+        let p2 = db.create_profile("Second").await.unwrap();
+        db.toggle_save(p2, "geometry", "easy", "9+9", 18)
+            .await
+            .unwrap();
+
+        let p1_saves = db.list_saves(1, None, None).await.unwrap();
+        assert_eq!(p1_saves.len(), 1);
+        assert_eq!(p1_saves[0].prompt, "2+2");
+
+        let p2_saves = db.list_saves(p2, None, None).await.unwrap();
+        assert_eq!(p2_saves.len(), 1);
+        assert_eq!(p2_saves[0].prompt, "9+9");
+
+        // Same question saved under both profiles is allowed.
+        db.toggle_save(p2, "algebra", "easy", "2+2", 4).await.unwrap();
+        assert_eq!(db.list_saves(p2, None, None).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn delete_profile_removes_its_saves() {
+        let db = Db::open("sqlite::memory:").await.unwrap();
+        db.toggle_save(1, "algebra", "easy", "2+2", 4).await.unwrap();
+        let p2 = db.create_profile("Second").await.unwrap();
+        db.toggle_save(p2, "geometry", "easy", "9+9", 18)
+            .await
+            .unwrap();
+
+        db.delete_profile(p2).await.unwrap();
+
+        assert!(db.list_saves(p2, None, None).await.unwrap().is_empty());
+        // Profile 1's saves survive.
+        assert_eq!(db.list_saves(1, None, None).await.unwrap().len(), 1);
+    }
 }
 /// A student profile with its usage count, as returned by `GET /api/profiles`.
 #[derive(sqlx::FromRow, Serialize)]
@@ -1085,11 +1229,138 @@ impl Db {
             .bind(id)
             .execute(&mut *tx)
             .await?;
+        sqlx::query("DELETE FROM saved_questions WHERE profile_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("DELETE FROM profiles WHERE id = ?")
             .bind(id)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
         Ok(())
+    }
+}
+
+/// A saved (starred) question belonging to a profile.
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct SavedQuestion {
+    pub id: i64,
+    pub topic: String,
+    pub difficulty: String,
+    pub prompt: String,
+    pub answer: i64,
+    pub note: Option<String>,
+}
+
+impl Db {
+    /// Toggle a saved question. If a row already exists for `(profile_id, prompt, answer)`
+    /// it is deleted and `None` is returned; otherwise the row is inserted and returned.
+    pub async fn toggle_save(
+        &self,
+        profile_id: i64,
+        topic: &str,
+        difficulty: &str,
+        prompt: &str,
+        answer: i64,
+    ) -> Result<Option<SavedQuestion>, sqlx::Error> {
+        // Check if exists
+        let existing: Option<(i64,)> =
+            sqlx::query_as("SELECT id FROM saved_questions WHERE profile_id = ? AND prompt = ? AND answer = ?")
+                .bind(profile_id)
+                .bind(prompt)
+                .bind(answer)
+                .fetch_optional(&self.0)
+                .await?;
+
+        if let Some(_) = existing {
+            sqlx::query("DELETE FROM saved_questions WHERE profile_id = ? AND prompt = ? AND answer = ?")
+                .bind(profile_id)
+                .bind(prompt)
+                .bind(answer)
+                .execute(&self.0)
+                .await?;
+            return Ok(None);
+        }
+
+        let row: SavedQuestion = sqlx::query_as(
+            "INSERT INTO saved_questions (profile_id, topic, difficulty, prompt, answer)
+             VALUES (?, ?, ?, ?, ?)
+             RETURNING id, topic, difficulty, prompt, answer, note",
+        )
+        .bind(profile_id)
+        .bind(topic)
+        .bind(difficulty)
+        .bind(prompt)
+        .bind(answer)
+        .fetch_one(&self.0)
+        .await?;
+
+        Ok(Some(row))
+    }
+
+    /// List saved questions for a profile, optionally filtered by topic and/or difficulty.
+    pub async fn list_saves(
+        &self,
+        profile_id: i64,
+        topic: Option<&str>,
+        difficulty: Option<&str>,
+    ) -> Result<Vec<SavedQuestion>, sqlx::Error> {
+        let mut sql = String::from(
+            "SELECT id, topic, difficulty, prompt, answer, note FROM saved_questions WHERE profile_id = ?",
+        );
+        if topic.is_some() {
+            sql.push_str(" AND topic = ?");
+        }
+        if difficulty.is_some() {
+            sql.push_str(" AND difficulty = ?");
+        }
+        sql.push_str(" ORDER BY id");
+
+        let mut q = sqlx::query_as::<_, SavedQuestion>(&sql).bind(profile_id);
+        if let Some(t) = topic {
+            q = q.bind(t);
+        }
+        if let Some(d) = difficulty {
+            q = q.bind(d);
+        }
+
+        let rows = q.fetch_all(&self.0).await?;
+        Ok(rows)
+    }
+
+    /// Get a single saved question by id, scoped to the given profile.
+    pub async fn saved_by_id(
+        &self,
+        profile_id: i64,
+        id: i64,
+    ) -> Result<Option<SavedQuestion>, sqlx::Error> {
+        let row: Option<SavedQuestion> = sqlx::query_as(
+            "SELECT id, topic, difficulty, prompt, answer, note FROM saved_questions WHERE id = ? AND profile_id = ?",
+        )
+        .bind(id)
+        .bind(profile_id)
+        .fetch_optional(&self.0)
+        .await?;
+        Ok(row)
+    }
+
+    /// Set or clear the note on a saved question. Returns the updated row, or None if not found.
+    pub async fn set_save_note(
+        &self,
+        profile_id: i64,
+        id: i64,
+        note: Option<&str>,
+    ) -> Result<Option<SavedQuestion>, sqlx::Error> {
+        let row: Option<SavedQuestion> = sqlx::query_as(
+            "UPDATE saved_questions SET note = ? WHERE id = ? AND profile_id = ?
+             RETURNING id, topic, difficulty, prompt, answer, note",
+        )
+        .bind(note)
+        .bind(id)
+        .bind(profile_id)
+        .fetch_optional(&self.0)
+        .await?;
+        Ok(row)
     }
 }
