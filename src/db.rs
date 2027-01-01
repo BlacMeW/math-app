@@ -162,11 +162,81 @@ impl Db {
         )
         .execute(&pool)
         .await?;
+        // Student profiles: every row of user data belongs to one profile.
+        // Profile 1 ("Default") always exists so pre-profile databases keep working.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS profiles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query("INSERT OR IGNORE INTO profiles (id, name) VALUES (1, 'Default')")
+            .execute(&pool)
+            .await?;
+
+        // Idempotent migration: give every table a profile_id. Existing rows
+        // default to profile 1, so no data is lost or moved.
+        for table in ["attempts", "review_cards", "exams"] {
+            let sql = format!("ALTER TABLE {table} ADD COLUMN profile_id INTEGER NOT NULL DEFAULT 1");
+            if let Err(e) = sqlx::query(&sql).execute(&pool).await {
+                let msg = e.to_string();
+                if !msg.contains("duplicate column") {
+                    return Err(e);
+                }
+            }
+        }
+
+        // The review queue used to be unique on (prompt, answer) only. Rebuild it
+        // so the same card can exist once per profile. Copying `id` explicitly
+        // keeps ids stable; box/due are copied untouched. Done only when the
+        // stored schema is still the old one, so restarting is safe.
+        let rc_sql: Option<String> =
+            sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE name = 'review_cards'")
+                .fetch_optional(&pool)
+                .await?;
+        let needs_rebuild = match &rc_sql {
+            Some(sql) => !sql.contains("UNIQUE (profile_id"),
+            None => false,
+        };
+        if needs_rebuild {
+            let mut tx = pool.begin().await?;
+            sqlx::query(
+                "CREATE TABLE review_cards_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    profile_id INTEGER NOT NULL,
+                    topic TEXT NOT NULL,
+                    difficulty TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    answer INTEGER NOT NULL,
+                    box INTEGER NOT NULL,
+                    due TEXT NOT NULL,
+                    UNIQUE (profile_id, prompt, answer)
+                )",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO review_cards_new (id, profile_id, topic, difficulty, prompt, answer, box, due)
+                 SELECT id, profile_id, topic, difficulty, prompt, answer, box, due FROM review_cards",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("DROP TABLE review_cards").execute(&mut *tx).await?;
+            sqlx::query("ALTER TABLE review_cards_new RENAME TO review_cards")
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+        }
+
         Ok(Self(pool))
     }
 
     pub async fn record(
         &self,
+        profile_id: i64,
         d: Difficulty,
         topic: &str,
         prompt: &str,
@@ -175,9 +245,10 @@ impl Db {
         correct: bool,
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
-            "INSERT INTO attempts (difficulty, topic, prompt, answer, given, correct)
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO attempts (profile_id, difficulty, topic, prompt, answer, given, correct)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
+        .bind(profile_id)
         .bind(d_str(d))
         .bind(topic)
         .bind(prompt)
@@ -190,19 +261,22 @@ impl Db {
     }
 
     /// Record a wrong answer: add the card, or reset an existing one to
-    /// box 1, due now. The same prompt+answer is only stored once.
+    /// box 1, due now. The same prompt+answer is only stored once per profile.
     pub async fn add_mistake(
         &self,
+        profile_id: i64,
         topic: &str,
         difficulty: &str,
         prompt: &str,
         answer: i64,
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
-            "INSERT INTO review_cards (topic, difficulty, prompt, answer, box, due)
-             VALUES (?, ?, ?, ?, 1, datetime('now'))
-             ON CONFLICT(prompt, answer) DO UPDATE SET box = 1, due = datetime('now')",
+            "INSERT INTO review_cards (profile_id, topic, difficulty, prompt, answer, box, due)
+             VALUES (?, ?, ?, ?, ?, 1, datetime('now'))
+             ON CONFLICT(profile_id, prompt, answer)
+             DO UPDATE SET box = 1, due = datetime('now')",
         )
+        .bind(profile_id)
         .bind(topic)
         .bind(difficulty)
         .bind(prompt)
@@ -213,31 +287,41 @@ impl Db {
     }
 
     /// The oldest card that is due now, if any.
-    pub async fn review_next(&self) -> Result<Option<ReviewCard>, sqlx::Error> {
+    pub async fn review_next(&self, profile_id: i64) -> Result<Option<ReviewCard>, sqlx::Error> {
         let card = sqlx::query_as::<_, ReviewCard>(&format!(
-            "{REVIEW_SELECT} WHERE due <= datetime('now')
+            "{REVIEW_SELECT} WHERE profile_id = ? AND due <= datetime('now')
              ORDER BY due ASC, id ASC LIMIT 1"
         ))
+        .bind(profile_id)
         .fetch_optional(&self.0)
         .await?;
         Ok(card)
     }
 
     /// How many cards are due now.
-    pub async fn review_due_count(&self) -> Result<i64, sqlx::Error> {
-        let count: (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM review_cards WHERE due <= datetime('now')")
-                .fetch_one(&self.0)
-                .await?;
+    pub async fn review_due_count(&self, profile_id: i64) -> Result<i64, sqlx::Error> {
+        let count: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM review_cards WHERE profile_id = ? AND due <= datetime('now')",
+        )
+        .bind(profile_id)
+        .fetch_one(&self.0)
+        .await?;
         Ok(count.0)
     }
 
-    /// Fetch a review card by id; `None` if the id is unknown.
-    pub async fn card_by_id(&self, id: i64) -> Result<Option<ReviewCard>, sqlx::Error> {
-        let card = sqlx::query_as::<_, ReviewCard>(&format!("{REVIEW_SELECT} WHERE id = ?"))
-            .bind(id)
-            .fetch_optional(&self.0)
-            .await?;
+    /// Fetch a review card by id; `None` if the id is unknown or belongs to
+    /// another profile.
+    pub async fn card_by_id(
+        &self,
+        profile_id: i64,
+        id: i64,
+    ) -> Result<Option<ReviewCard>, sqlx::Error> {
+        let card =
+            sqlx::query_as::<_, ReviewCard>(&format!("{REVIEW_SELECT} WHERE id = ? AND profile_id = ?"))
+                .bind(id)
+                .bind(profile_id)
+                .fetch_optional(&self.0)
+                .await?;
         Ok(card)
     }
 
@@ -246,50 +330,60 @@ impl Db {
     /// answer in box 4 removes the card. Wrong: back to box 1, due now.
     pub async fn review_grade(
         &self,
+        profile_id: i64,
         id: i64,
         correct: bool,
     ) -> Result<Option<ReviewCard>, sqlx::Error> {
-        let card = sqlx::query_as::<_, ReviewCard>(&format!("{REVIEW_SELECT} WHERE id = ?"))
-            .bind(id)
-            .fetch_optional(&self.0)
-            .await?;
+        let card = sqlx::query_as::<_, ReviewCard>(&format!(
+            "{REVIEW_SELECT} WHERE id = ? AND profile_id = ?"
+        ))
+        .bind(id)
+        .bind(profile_id)
+        .fetch_optional(&self.0)
+        .await?;
         let Some(card) = card else {
             return Ok(None);
         };
         if correct {
             let next_box = card.box_level + 1;
             if next_box > 4 {
-                sqlx::query("DELETE FROM review_cards WHERE id = ?")
+                sqlx::query("DELETE FROM review_cards WHERE id = ? AND profile_id = ?")
                     .bind(id)
+                    .bind(profile_id)
                     .execute(&self.0)
                     .await?;
             } else {
                 // Boxes 2, 3, 4 become due after 1, 3, 7 days.
                 let days = [1, 3, 7][next_box as usize - 2];
                 sqlx::query(
-                    "UPDATE review_cards SET box = ?, due = datetime('now', ?) WHERE id = ?",
+                    "UPDATE review_cards SET box = ?, due = datetime('now', ?) WHERE id = ? AND profile_id = ?",
                 )
                 .bind(next_box)
                 .bind(format!("+{days} days"))
                 .bind(id)
+                .bind(profile_id)
                 .execute(&self.0)
                 .await?;
             }
         } else {
-            sqlx::query("UPDATE review_cards SET box = 1, due = datetime('now') WHERE id = ?")
-                .bind(id)
-                .execute(&self.0)
-                .await?;
+            sqlx::query(
+                "UPDATE review_cards SET box = 1, due = datetime('now') WHERE id = ? AND profile_id = ?",
+            )
+            .bind(id)
+            .bind(profile_id)
+            .execute(&self.0)
+            .await?;
         }
         Ok(Some(card))
     }
 
     /// Correct answers recorded today (local day), for the daily goal bar.
-    pub async fn daily_progress(&self) -> Result<DailyProgress, sqlx::Error> {
+    pub async fn daily_progress(&self, profile_id: i64) -> Result<DailyProgress, sqlx::Error> {
         let (total, correct) = sqlx::query_as::<_, (i64, i64)>(
             "SELECT COUNT(*), COALESCE(SUM(correct), 0) FROM attempts
-             WHERE date(created_at, 'localtime') = date('now', 'localtime')",
+             WHERE profile_id = ? AND date(created_at, 'localtime') = date('now', 'localtime')",
         )
+        .bind(profile_id)
         .fetch_one(&self.0)
         .await?;
         Ok(DailyProgress {
@@ -300,10 +394,13 @@ impl Db {
     }
 
     /// Consecutive correct answers ending at the most recent attempt.
-    pub async fn current_streak(&self) -> Result<u64, sqlx::Error> {
-        let rows = sqlx::query_as::<_, (i64,)>("SELECT correct FROM attempts ORDER BY id DESC")
-            .fetch_all(&self.0)
-            .await?;
+    pub async fn current_streak(&self, profile_id: i64) -> Result<u64, sqlx::Error> {
+        let rows = sqlx::query_as::<_, (i64,)>(
+            "SELECT correct FROM attempts WHERE profile_id = ? ORDER BY id DESC",
+        )
+        .bind(profile_id)
+        .fetch_all(&self.0)
+        .await?;
         let mut n = 0u64;
         for (c,) in rows {
             if c != 0 {
@@ -316,7 +413,7 @@ impl Db {
     }
 
     /// Attempts per day for the last 7 days (local), zero-filled, oldest first.
-    pub async fn daily_activity(&self) -> Result<Vec<DayActivity>, sqlx::Error> {
+    pub async fn daily_activity(&self, profile_id: i64) -> Result<Vec<DayActivity>, sqlx::Error> {
         // All 7 day keys, oldest first, generated in SQL.
         let days: Vec<(String,)> = sqlx::query_as(
             "WITH RECURSIVE cnt(i) AS (
@@ -330,9 +427,10 @@ impl Db {
         let counts = sqlx::query_as::<_, (String, i64, i64)>(
             "SELECT date(created_at, 'localtime'), COUNT(*), COALESCE(SUM(correct), 0)
              FROM attempts
-             WHERE date(created_at, 'localtime') >= date('now', 'localtime', '-6 days')
+             WHERE profile_id = ? AND date(created_at, 'localtime') >= date('now', 'localtime', '-6 days')
              GROUP BY 1",
         )
+        .bind(profile_id)
         .fetch_all(&self.0)
         .await?;
 
@@ -352,17 +450,20 @@ impl Db {
             .collect()
     }
 
-    pub async fn stats(&self) -> Result<Stats, sqlx::Error> {
+    pub async fn stats(&self, profile_id: i64) -> Result<Stats, sqlx::Error> {
         let (total, correct) = sqlx::query_as::<_, (i64, i64)>(
-            "SELECT COUNT(*), COALESCE(SUM(correct), 0) FROM attempts",
+            "SELECT COUNT(*), COALESCE(SUM(correct), 0) FROM attempts WHERE profile_id = ?",
         )
+        .bind(profile_id)
         .fetch_one(&self.0)
         .await?;
 
         let diff_rows = sqlx::query_as::<_, (String, i64, i64)>(
             "SELECT difficulty, COUNT(*), COALESCE(SUM(correct), 0)
-             FROM attempts GROUP BY difficulty ORDER BY difficulty",
+             FROM attempts WHERE profile_id = ?
+             GROUP BY difficulty ORDER BY difficulty",
         )
+        .bind(profile_id)
         .fetch_all(&self.0)
         .await?;
 
@@ -370,23 +471,25 @@ impl Db {
         // GROUP BY only returns topics that actually have attempts.
         let topic_rows = sqlx::query_as::<_, (String, i64, i64)>(
             "SELECT topic, COUNT(*), COALESCE(SUM(correct), 0)
-             FROM attempts GROUP BY topic
+             FROM attempts WHERE profile_id = ? GROUP BY topic
              ORDER BY CAST(SUM(correct) AS REAL) / COUNT(*) ASC, COUNT(*) DESC",
         )
+        .bind(profile_id)
         .fetch_all(&self.0)
         .await?;
 
         let recent_rows =
             sqlx::query_as::<_, (i64, String, String, String, i64, i64, i64, String)>(
                 "SELECT id, difficulty, topic, prompt, answer, given, correct, created_at
-             FROM attempts ORDER BY id DESC LIMIT 10",
+             FROM attempts WHERE profile_id = ? ORDER BY id DESC LIMIT 10",
             )
+            .bind(profile_id)
             .fetch_all(&self.0)
             .await?;
 
-        let daily = self.daily_progress().await?;
-        let streak = self.current_streak().await?;
-        let history = self.daily_activity().await?;
+        let daily = self.daily_progress(profile_id).await?;
+        let streak = self.current_streak(profile_id).await?;
+        let history = self.daily_activity(profile_id).await?;
 
         let total = total as u64;
         let correct = correct as u64;
@@ -443,15 +546,17 @@ impl Db {
     /// `ends_at` is computed by SQL so the server clock decides the deadline.
     pub async fn create_exam(
         &self,
+        profile_id: i64,
         topics: &[String],
         count: i64,
         minutes: i64,
     ) -> Result<i64, sqlx::Error> {
         let id: i64 = sqlx::query_scalar(
-            "INSERT INTO exams (count, minutes, ends_at)
-             VALUES (?, ?, datetime('now', '+' || ? || ' minutes'))
+            "INSERT INTO exams (profile_id, count, minutes, ends_at)
+             VALUES (?, ?, ?, datetime('now', '+' || ? || ' minutes'))
              RETURNING id",
         )
+        .bind(profile_id)
         .bind(count)
         .bind(minutes)
         .bind(minutes)
@@ -471,22 +576,24 @@ impl Db {
     }
 
     /// (count, ends_at, next_difficulty) for an exam; None if the exam is unknown.
-    pub async fn exam_row(&self, id: i64) -> Result<Option<(i64, String, String)>, sqlx::Error> {
+    pub async fn exam_row(&self, profile_id: i64, id: i64) -> Result<Option<(i64, String, String)>, sqlx::Error> {
         let row = sqlx::query_as::<_, (i64, String, String)>(
-            "SELECT count, ends_at, next_difficulty FROM exams WHERE id = ?",
+            "SELECT count, ends_at, next_difficulty FROM exams WHERE id = ? AND profile_id = ?",
         )
         .bind(id)
+        .bind(profile_id)
         .fetch_optional(&self.0)
         .await?;
         Ok(row)
     }
 
     /// Whether the exam's time is up (server clock decides).
-    pub async fn exam_expired(&self, id: i64) -> Result<bool, sqlx::Error> {
+    pub async fn exam_expired(&self, profile_id: i64, id: i64) -> Result<bool, sqlx::Error> {
         let expired: Option<bool> = sqlx::query_scalar(
-            "SELECT datetime('now') > ends_at FROM exams WHERE id = ?",
+            "SELECT datetime('now') > ends_at FROM exams WHERE id = ? AND profile_id = ?",
         )
         .bind(id)
+        .bind(profile_id)
         .fetch_optional(&self.0)
         .await?;
         Ok(expired.unwrap_or(false))
@@ -494,12 +601,20 @@ impl Db {
 
     /// The current unanswered question. If not yet generated, it is created
     /// now with the exam's adaptive difficulty. Never exposes the answer.
-    pub async fn current_question(&self, exam_id: i64) -> Result<Option<ExamQ>, sqlx::Error> {
+    pub async fn current_question(
+        &self,
+        profile_id: i64,
+        exam_id: i64,
+    ) -> Result<Option<ExamQ>, sqlx::Error> {
         let row: Option<(i64, String, Option<String>, Option<String>)> = sqlx::query_as(
             "SELECT idx, topic, difficulty, prompt FROM exam_questions
-             WHERE exam_id = ? AND correct IS NULL ORDER BY idx LIMIT 1",
+             WHERE exam_id = ? AND correct IS NULL
+               AND exam_id IN (SELECT id FROM exams WHERE id = ? AND profile_id = ?)
+             ORDER BY idx LIMIT 1",
         )
         .bind(exam_id)
+        .bind(exam_id)
+        .bind(profile_id)
         .fetch_optional(&self.0)
         .await?;
         let (idx, topic, difficulty, prompt) = match row {
@@ -509,7 +624,7 @@ impl Db {
         let prompt = match (prompt, difficulty) {
             (Some(p), Some(d)) => (d, p),
             _ => {
-                let next = match self.exam_row(exam_id).await {
+                let next = match self.exam_row(profile_id, exam_id).await {
                     Ok(Some((_, _, nd))) => nd,
                     _ => "medium".to_string(),
                 };
@@ -543,12 +658,13 @@ impl Db {
     /// The caller must check expiry first (expired answers must be refused).
     pub async fn answer_question(
         &self,
+        profile_id: i64,
         exam_id: i64,
         idx: i64,
         given: i64,
     ) -> Result<Option<AnswerOutcome>, sqlx::Error> {
-        // Exam must exist.
-        if self.exam_row(exam_id).await?.is_none() {
+        // Exam must exist and belong to this profile.
+        if self.exam_row(profile_id, exam_id).await?.is_none() {
             return Ok(None);
         }
         // Current unanswered index.
@@ -577,7 +693,7 @@ impl Db {
         let correct = given == answer;
 
         // Adaptive difficulty: correct steps up, wrong steps down, clamped.
-        let (_, _, _prev) = self.exam_row(exam_id).await?.unwrap();
+        let (_, _, _prev) = self.exam_row(profile_id, exam_id).await?.unwrap();
         let cur = Difficulty::parse(&difficulty).unwrap_or(Difficulty::Medium);
         let next = if correct {
             match cur {
@@ -625,12 +741,15 @@ impl Db {
     }
 
     /// Mark every unanswered question wrong (time is up).
-    pub async fn finish_unanswered(&self, exam_id: i64) -> Result<(), sqlx::Error> {
+    pub async fn finish_unanswered(&self, profile_id: i64, exam_id: i64) -> Result<(), sqlx::Error> {
         sqlx::query(
             "UPDATE exam_questions SET correct = 0
-             WHERE exam_id = ? AND correct IS NULL",
+             WHERE exam_id = ? AND correct IS NULL
+               AND exam_id IN (SELECT id FROM exams WHERE id = ? AND profile_id = ?)",
         )
         .bind(exam_id)
+        .bind(exam_id)
+        .bind(profile_id)
         .execute(&self.0)
         .await?;
         Ok(())
@@ -638,19 +757,23 @@ impl Db {
 
     /// Report for a finished exam; Running while unanswered remain and time
     /// has not expired.
-    pub async fn exam_report(&self, exam_id: i64) -> Result<ExamReportOutcome, sqlx::Error> {
+    pub async fn exam_report(&self, profile_id: i64, exam_id: i64) -> Result<ExamReportOutcome, sqlx::Error> {
         let rows: Vec<ExamItemRow> = sqlx::query_as(
             "SELECT idx, topic, prompt, given, answer, correct FROM exam_questions
-             WHERE exam_id = ? ORDER BY idx",
+             WHERE exam_id = ?
+               AND exam_id IN (SELECT id FROM exams WHERE id = ? AND profile_id = ?)
+             ORDER BY idx",
         )
         .bind(exam_id)
+        .bind(exam_id)
+        .bind(profile_id)
         .fetch_all(&self.0)
         .await?;
         if rows.is_empty() {
             return Ok(ExamReportOutcome::NotFound);
         }
         let unanswered = rows.iter().filter(|r| r.correct.is_none()).count();
-        let running = unanswered > 0 && !self.exam_expired(exam_id).await?;
+        let running = unanswered > 0 && !self.exam_expired(profile_id, exam_id).await?;
         if running {
             return Ok(ExamReportOutcome::Running);
         }
@@ -696,19 +819,21 @@ impl Db {
     }
 
     /// Last 10 finished exams, newest first.
-    pub async fn recent_exams(&self) -> Result<Vec<ExamSummary>, sqlx::Error> {
+    pub async fn recent_exams(&self, profile_id: i64) -> Result<Vec<ExamSummary>, sqlx::Error> {
         let rows = sqlx::query_as::<_, ExamSummary>(
             "SELECT e.id, e.count, e.created_at, e.ends_at,
                     (SELECT COUNT(*) FROM exam_questions q
                      WHERE q.exam_id = e.id AND q.correct = 1) AS correct,
                     (SELECT COUNT(*) FROM exam_questions q WHERE q.exam_id = e.id) AS total
              FROM exams e
-             WHERE (NOT EXISTS (
-                       SELECT 1 FROM exam_questions q
-                       WHERE q.exam_id = e.id AND q.correct IS NULL))
-                OR e.ends_at <= datetime('now')
+             WHERE e.profile_id = ?
+               AND ((NOT EXISTS (
+                        SELECT 1 FROM exam_questions q
+                        WHERE q.exam_id = e.id AND q.correct IS NULL))
+                    OR e.ends_at <= datetime('now'))
              ORDER BY e.id DESC LIMIT 10",
         )
+        .bind(profile_id)
         .fetch_all(&self.0)
         .await?;
         Ok(rows)
@@ -819,13 +944,13 @@ mod tests {
     #[tokio::test]
     async fn daily_progress_counts_today() {
         let db = Db::open("sqlite::memory:").await.unwrap();
-        db.record(Difficulty::Easy, "algebra", "3x = 12", 4, 4, true)
+        db.record(1, Difficulty::Easy, "algebra", "3x = 12", 4, 4, true)
             .await
             .unwrap();
-        db.record(Difficulty::Easy, "algebra", "2x = 8", 4, 5, false)
+        db.record(1, Difficulty::Easy, "algebra", "2x = 8", 4, 5, false)
             .await
             .unwrap();
-        let daily = db.daily_progress().await.unwrap();
+        let daily = db.daily_progress(1).await.unwrap();
         assert_eq!(daily.total, 2);
         assert_eq!(daily.correct, 1);
         assert_eq!(daily.goal, DAILY_GOAL);
@@ -836,33 +961,135 @@ mod tests {
         let db = Db::open("sqlite::memory:").await.unwrap();
         // 3 correct, then a wrong, then 2 correct: streak ends at 2.
         for i in 0..3 {
-            db.record(Difficulty::Easy, "algebra", &format!("q{i}"), 1, 1, true)
+            db.record(1, Difficulty::Easy, "algebra", &format!("q{i}"), 1, 1, true)
                 .await
                 .unwrap();
         }
-        db.record(Difficulty::Easy, "algebra", "bad", 1, 2, false)
+        db.record(1, Difficulty::Easy, "algebra", "bad", 1, 2, false)
             .await
             .unwrap();
         for i in 0..2 {
-            db.record(Difficulty::Easy, "algebra", &format!("g{i}"), 1, 1, true)
+            db.record(1, Difficulty::Easy, "algebra", &format!("g{i}"), 1, 1, true)
                 .await
                 .unwrap();
         }
-        assert_eq!(db.current_streak().await.unwrap(), 2);
+        assert_eq!(db.current_streak(1).await.unwrap(), 2);
     }
 
     #[tokio::test]
     async fn daily_activity_zero_fills_seven_days() {
         let db = Db::open("sqlite::memory:").await.unwrap();
-        db.record(Difficulty::Easy, "algebra", "5+5", 10, 10, true)
+        db.record(1, Difficulty::Easy, "algebra", "5+5", 10, 10, true)
             .await
             .unwrap();
-        let history = db.daily_activity().await.unwrap();
+        let history = db.daily_activity(1).await.unwrap();
         assert_eq!(history.len(), 7);
         let today = history.last().unwrap();
         assert_eq!(today.total, 1);
         assert_eq!(today.correct, 1);
         // The other six days have no attempts.
         assert!(history[..6].iter().all(|d| d.total == 0 && d.correct == 0));
+    }
+}
+/// A student profile with its usage count, as returned by `GET /api/profiles`.
+#[derive(sqlx::FromRow, Serialize)]
+pub struct ProfileInfo {
+    pub id: i64,
+    pub name: String,
+    pub attempt_count: i64,
+}
+
+impl Db {
+    /// All profiles, each with the number of attempts recorded under it.
+    pub async fn list_profiles(&self) -> Result<Vec<ProfileInfo>, sqlx::Error> {
+        sqlx::query_as::<_, ProfileInfo>(
+            "SELECT p.id AS id, p.name AS name, COUNT(a.id) AS attempt_count
+             FROM profiles p
+             LEFT JOIN attempts a ON a.profile_id = p.id
+             GROUP BY p.id, p.name
+             ORDER BY p.id",
+        )
+        .fetch_all(&self.0)
+        .await
+    }
+
+    /// Whether a profile with the given id exists.
+    pub async fn profile_exists(&self, id: i64) -> Result<bool, sqlx::Error> {
+        let row: Option<(i64,)> = sqlx::query_as("SELECT id FROM profiles WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.0)
+            .await?;
+        Ok(row.is_some())
+    }
+
+    /// Insert a new profile; the caller has already validated the name.
+    pub async fn create_profile(&self, name: &str) -> Result<i64, sqlx::Error> {
+        let row: (i64,) = sqlx::query_as("INSERT INTO profiles (name) VALUES (?) RETURNING id")
+            .bind(name)
+            .fetch_one(&self.0)
+            .await?;
+        Ok(row.0)
+    }
+
+    /// Rename a profile; the caller has already validated the name and id.
+    pub async fn rename_profile(&self, id: i64, name: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE profiles SET name = ? WHERE id = ?")
+            .bind(name)
+            .bind(id)
+            .execute(&self.0)
+            .await?;
+        Ok(())
+    }
+
+    /// Whether another profile already uses this name.
+    ///
+    /// `lower()` handles ASCII case-insensitivity (English letters); non-ASCII
+    /// names like Myanmar script have no case folding in SQLite and compare
+    /// exactly, which matches the spec. `exclude_id` lets a rename ignore the
+    /// profile's own current name.
+    pub async fn find_name_conflict(
+        &self,
+        name: &str,
+        exclude_id: Option<i64>,
+    ) -> Result<bool, sqlx::Error> {
+        let sql = match exclude_id {
+            Some(_) => "SELECT id FROM profiles WHERE lower(name) = lower(?) AND id != ?",
+            None => "SELECT id FROM profiles WHERE lower(name) = lower(?)",
+        };
+        let mut q = sqlx::query_as::<_, (i64,)>(sql).bind(name);
+        if let Some(exclude_id) = exclude_id {
+            q = q.bind(exclude_id);
+        }
+        let row = q.fetch_optional(&self.0).await?;
+        Ok(row.is_some())
+    }
+
+    /// Delete a profile and all of its data in a single transaction:
+    /// exam_questions of the profile's exams, then exams, attempts,
+    /// review_cards, and finally the profile row itself.
+    pub async fn delete_profile(&self, id: i64) -> Result<(), sqlx::Error> {
+        let mut tx = self.0.begin().await?;
+        sqlx::query("DELETE FROM exam_questions WHERE exam_id IN (SELECT id FROM exams WHERE profile_id = ?)")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM exams WHERE profile_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM attempts WHERE profile_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM review_cards WHERE profile_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM profiles WHERE id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
     }
 }

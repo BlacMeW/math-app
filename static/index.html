@@ -298,6 +298,50 @@
     .stats-row { flex-wrap: wrap; }
     .stat { min-width: 40%; }
   }
+  /* ---------- profile switcher ---------- */
+  .profile-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: -10px 0 20px; }
+  .profile-menu { position: relative; }
+  .profile-menu > .profile-current {
+    display: inline-flex; align-items: center; gap: 8px; font: inherit; font-size: .85rem;
+    background: var(--card); color: var(--text); border: 1px solid var(--border);
+    border-radius: 999px; padding: .3rem .8rem; cursor: pointer;
+  }
+  .profile-menu > .profile-current:hover { border-color: var(--accent); }
+  .profile-menu > .profile-current .caret { color: var(--muted); font-size: .7rem; }
+  .profile-panel {
+    position: absolute; top: calc(100% + 6px); left: 0; z-index: 40; min-width: 260px;
+    background: var(--card-2); border: 1px solid var(--border); border-radius: 12px;
+    padding: 8px; box-shadow: 0 18px 40px rgba(0,0,0,.45);
+  }
+  .profile-panel[hidden] { display: none; }
+  .profile-panel .label { font-size: .7rem; text-transform: uppercase; letter-spacing: .1em; color: var(--muted); padding: 4px 6px 6px; }
+  .profile-item { display: flex; align-items: center; gap: 6px; padding: 3px 4px; border-radius: 8px; }
+  .profile-item:hover { background: rgba(56,189,248,.10); }
+  .profile-item .name { flex: 1; text-align: left; font: inherit; font-size: .85rem; color: var(--text);
+    background: transparent; border: 0; padding: 5px 6px; cursor: pointer;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .profile-item.current .name { color: var(--accent); font-weight: 700; }
+  .profile-item .icon {
+    flex-shrink: 0; font: inherit; font-size: .74rem; color: var(--muted); background: transparent;
+    border: 1px solid transparent; border-radius: 6px; padding: 3px 6px; cursor: pointer;
+  }
+  .profile-item .icon:hover { color: var(--text); border-color: var(--border); }
+  .profile-item .icon.danger:hover { color: var(--bad); border-color: var(--bad); }
+  .profile-item .icon.confirm { color: #0b1220; background: var(--bad); border-color: var(--bad); font-weight: 700; }
+  .profile-form { display: flex; gap: 6px; padding: 8px 4px 2px; border-top: 1px solid var(--border-soft); margin-top: 6px; }
+  .profile-form[hidden] { display: none; }
+  .profile-form input {
+    flex: 1; min-width: 0; font: inherit; font-size: .85rem; color: var(--text);
+    background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: .35rem .5rem;
+  }
+  .profile-form input:focus { outline: none; border-color: var(--accent); }
+  .profile-form button {
+    font: inherit; font-size: .8rem; background: var(--accent); color: #0b1220; font-weight: 700;
+    border: 0; border-radius: 8px; padding: .35rem .7rem; cursor: pointer;
+  }
+  .profile-form button.cancel { background: transparent; color: var(--muted); border: 1px solid var(--border); font-weight: 500; }
+  .profile-error { color: var(--bad); font-size: .8rem; margin: 0 4px 6px; min-height: 1rem; }
+  .profile-error[hidden] { display: none; }
 </style>
 <link rel="stylesheet" href="/katex/katex.min.css?v=2">
 </head>
@@ -340,6 +384,27 @@
         <div class="desc">Algebra, derivatives, limits and integrals with step-by-step visuals and progress tracking.</div>
       </div>
       <span class="badge-pill">Computed in Rust</span>
+    </div>
+
+    <div class="profile-bar">
+      <div class="profile-menu" id="profileMenu">
+        <button type="button" class="profile-current" id="profileCurrent" aria-haspopup="true" aria-expanded="false">
+          <span id="profileCurrentName">Profile</span><span class="caret">▾</span>
+        </button>
+        <div class="profile-panel" id="profilePanel" hidden>
+          <div class="label">Profiles</div>
+          <div id="profileList"></div>
+          <div class="profile-form" id="profileNewForm" hidden>
+            <input type="text" id="profileNewName" placeholder="New profile name" autocomplete="off">
+            <button type="button" id="profileNewSave">Add</button>
+            <button type="button" class="cancel" id="profileNewCancel">Cancel</button>
+          </div>
+          <div class="profile-form" id="profileNewTriggerWrap" style="border-top:0;padding-top:6px;">
+            <button type="button" id="profileNewOpen">＋ New profile</button>
+          </div>
+          <p class="profile-error" id="profileError" hidden></p>
+        </div>
+      </div>
     </div>
 
     <div class="model-banner warn" id="modelBanner">
@@ -537,7 +602,7 @@ async function streamLLM(url, body, onText) {
   };
   let res;
   try {
-    res = await fetch(url, {
+    res = await apiFetch(url, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body)
@@ -609,6 +674,22 @@ let exam = null;          // {id, count, ends_at} of the active exam
 let examQ = null;         // current exam question from the API
 let examTimer = null;     // setInterval handle for the countdown
 let examAnswered = 0;     // questions answered so far in the running exam
+let profileEpoch = 0;     // bumped on profile switch; stale renders from older epochs are dropped
+
+// ---- Per-profile state helpers ----
+function activeExamKey(){ return 'activeExam_' + profileId; }
+// Called when the active profile changes: re-render everything profile-scoped.
+async function onProfileChanged(){
+  await Promise.all([refreshStats(), refreshReview(), loadPastExams()]);
+}
+// Clear exam state left over from a different profile (all profiles share the
+// screen; the running exam itself is guarded from profile switches by menu locking).
+function resetExamState(){
+  if (examMode || exam || examQ || examAnswered > 0 || examTimer !== null) {
+    examMode = false; exam = null; examQ = null; examAnswered = 0;
+    if (examTimer !== null) { clearInterval(examTimer); examTimer = null; }
+  }
+}
 
 // ---- Interactive canvas plotting ----
 // Vanilla-JS canvas plot with hover crosshair + coordinate readout, wheel zoom,
@@ -996,7 +1077,7 @@ async function redrawVisual(stepText) {
   const oldNote = document.querySelector('.visual .redraw-note');
   if (oldNote) oldNote.remove();
   try {
-    const res = await fetch('/api/llm/redraw', {
+    const res = await apiFetch('/api/llm/redraw', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1191,7 +1272,7 @@ $('hintBtn').addEventListener('click', async () => {
     if (stream.ok) {
       setMath($('hint'), stream.text);
     } else {
-      const res = await fetch('/api/hint', {
+      const res = await apiFetch('/api/hint', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(payload)
@@ -1215,7 +1296,7 @@ $('explainBtn').addEventListener('click', async () => {
     if (stream.ok) {
       setMath($('explanation'), stream.text);
     } else {
-      const res = await fetch('/api/explain', {
+      const res = await apiFetch('/api/explain', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(payload)
@@ -1262,14 +1343,17 @@ $('answer').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('submi
 // ---- Review mistakes (spaced repetition) ----
 
 async function refreshReview() {
+  const e = profileEpoch;   // stale guard: drop late responses from an older profile
   try {
-    const res = await fetch('/api/review/next');
+    const res = await apiFetch('/api/review/next');
     const data = await res.json();
+    if (e !== profileEpoch) return null;
     const n = data.due || 0;
     $('reviewBtn').textContent = n > 0 ? `Review mistakes (${n})` : 'Review mistakes';
     $('reviewBtn').disabled = n === 0;
     return data;
   } catch {
+    if (e !== profileEpoch) return null;
     $('reviewBtn').disabled = true;
     return null;
   }
@@ -1317,7 +1401,7 @@ async function submitReview(num) {
   $('feedback').textContent = ''; $('feedback').className = 'feedback';
   $('submitBtn').disabled = true;
   try {
-    const res = await fetch('/api/review/answer', {
+    const res = await apiFetch('/api/review/answer', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ id: reviewCard.id, answer: num })
@@ -1389,7 +1473,7 @@ async function nextQuestion() {
   $('thinking').style.display = 'flex';
   $('equation').classList.add('dim');
   try {
-    const res = await fetch('/api/question', {
+    const res = await apiFetch('/api/question', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ difficulty, topic })
@@ -1413,7 +1497,7 @@ async function submit(given) {
   busy = true;
   $('feedback').textContent = ''; $('feedback').className = 'feedback';
   try {
-    const res = await fetch('/api/answer', {
+    const res = await apiFetch('/api/answer', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
@@ -1487,6 +1571,252 @@ function renderWeekChart(history, goal) {
     chart.appendChild(col);
   }
 }
+
+  /* ---------- profiles ---------- */
+  let profileId = parseInt(localStorage.getItem('activeProfileId') || '1', 10);
+  let profiles = [];
+  let pendingDelete = null;   // profile id awaiting the second (confirm) click
+  let renamingId = null;      // profile id currently being renamed inline
+
+  // Every /api request carries the active profile.
+  function apiFetch(url, opts = {}) {
+    const headers = Object.assign({}, opts.headers || {});
+    headers['x-profile-id'] = String(profileId);
+    return fetch(url, Object.assign({}, opts, { headers }));
+  }
+
+  function showProfileError(msg) {
+    const el = document.getElementById('profileError');
+    if (!el) return;
+    el.textContent = msg || '';
+    el.hidden = !msg;
+  }
+
+  async function readErr(res) {
+    let body = null;
+    try { body = await res.json(); } catch { /* non-JSON error body */ }
+    const msg = (body && body.error) || `Request failed (${res.status})`;
+    showProfileError(msg);
+    return msg;
+  }
+
+  function renderProfiles() {
+    const list = document.getElementById('profileList');
+    if (!list) return;
+    list.textContent = '';
+    for (const p of profiles) {
+      const row = document.createElement('div');
+      row.className = 'profile-item' + (p.id === profileId ? ' current' : '');
+
+      if (renamingId === p.id) {
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.value = p.name || '';
+        input.style.cssText = 'flex:1;font:inherit;font-size:.85rem;padding:2px 6px;border-radius:6px;border:1px solid var(--border);background:var(--bg-soft,transparent);color:var(--text);';
+        const save = document.createElement('button');
+        save.type = 'button';
+        save.className = 'icon';
+        save.textContent = '✓';
+        save.title = 'Save name';
+        const cancel = document.createElement('button');
+        cancel.type = 'button';
+        cancel.className = 'icon';
+        cancel.textContent = '✕';
+        cancel.title = 'Cancel';
+        const doSave = async () => {
+          const name = input.value.trim();
+          if (!name) { showProfileError('Name cannot be empty.'); return; }
+          renamingId = null;
+          await patchProfile(p.id, name);
+        };
+        save.addEventListener('click', doSave);
+        cancel.addEventListener('click', () => { renamingId = null; renderProfiles(); });
+        input.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') doSave();
+          else if (e.key === 'Escape') { renamingId = null; renderProfiles(); }
+        });
+        row.append(input, save, cancel);
+      } else {
+        const name = document.createElement('button');
+        name.type = 'button';
+        name.className = 'name';
+        name.textContent = p.name;          // never innerHTML: names are user data
+        name.addEventListener('click', () => selectProfile(p.id));
+        const ren = document.createElement('button');
+        ren.type = 'button';
+        ren.className = 'icon';
+        ren.textContent = '✎';
+        ren.title = 'Rename';
+        ren.addEventListener('click', () => { renamingId = p.id; renderProfiles(); });
+        row.append(name, ren);
+
+        if (profiles.length > 1) {
+          const del = document.createElement('button');
+          del.type = 'button';
+          del.className = 'icon danger' + (pendingDelete === p.id ? ' confirm' : '');
+          del.textContent = pendingDelete === p.id ? 'Sure?' : '🗑';
+          del.title = pendingDelete === p.id ? 'Click again to delete' : 'Delete profile';
+          del.addEventListener('click', () => deleteProfile(p));
+          row.append(del);
+        }
+      }
+      list.append(row);
+    }
+    paintProfileName();
+  }
+
+  function paintProfileName() {
+    const me = profiles.find(p => p.id === profileId);
+    const el = document.getElementById('profileCurrentName');
+    if (el) el.textContent = me ? me.name : 'Profile';
+  }
+
+  function setProfilePanel(open) {
+    const panel = document.getElementById('profilePanel');
+    const btn = document.getElementById('profileCurrent');
+    if (!panel) return;
+    panel.hidden = !open;
+    if (btn) btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (!open) { showProfileError(''); pendingDelete = null; }
+  }
+
+  async function loadProfiles() {
+    try {
+      const res = await apiFetch('/api/profiles');
+      if (!res.ok) { await readErr(res); return; }
+      const body = await res.json();
+      profiles = (body && body.profiles) || [];
+      if (!profiles.some(p => p.id === profileId)) {
+        profileId = 1;
+        localStorage.setItem('activeProfileId', '1');
+      }
+      renderProfiles();
+    } catch (e) {
+      showProfileError('Could not load profiles: ' + e.message);
+    }
+  }
+
+  async function selectProfile(id) {
+    if (id === profileId) { setProfilePanel(false); return; }
+    profileId = id;
+    localStorage.setItem('activeProfileId', String(id));
+    pendingDelete = null;
+    renderProfiles();
+    setProfilePanel(false);
+    // Drop any in-flight renders from the previous profile and clear exam state.
+    profileEpoch++;
+    resetExamState();
+    if (typeof onProfileChanged === 'function') await onProfileChanged();
+  }
+
+  async function patchProfile(id, name) {
+    try {
+      const res = await apiFetch('/api/profiles/' + id, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name }),
+      });
+      if (!res.ok) { await readErr(res); renderProfiles(); return; }
+      const body = await res.json();
+      const updated = body && body.profile;
+      const i = profiles.findIndex(p => p.id === id);
+      if (i >= 0 && updated) profiles[i] = updated;
+      else await loadProfiles();
+      renderProfiles();
+    } catch (e) {
+      showProfileError('Could not rename profile: ' + e.message);
+      renderProfiles();
+    }
+  }
+
+  async function createProfile(name) {
+    try {
+      const res = await apiFetch('/api/profiles', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name }),
+      });
+      if (!res.ok) { await readErr(res); return; }
+      const body = await res.json();
+      await loadProfiles();
+      const created = body && body.profile;
+      if (created && created.id) await selectProfile(created.id);
+    } catch (e) {
+      showProfileError('Could not create profile: ' + e.message);
+    }
+  }
+
+  async function deleteProfile(p) {
+    // Second click on the same row confirms; no window.confirm anywhere.
+    if (pendingDelete !== p.id) {
+      pendingDelete = p.id;
+      renderProfiles();
+      return;
+    }
+    pendingDelete = null;
+    try {
+      const r = await apiFetch('/api/profiles/' + p.id, { method: 'DELETE' });
+      if (!r.ok) { await readErr(r); renderProfiles(); return; }
+      await loadProfiles();
+      if (!profiles.some(x => x.id === profileId)) {
+        profileId = 1;
+        localStorage.setItem('activeProfileId', '1');
+      }
+      renderProfiles();
+      setProfilePanel(false);
+      if (typeof onProfileChanged === 'function') await onProfileChanged();
+    } catch (e) {
+      showProfileError('Could not delete profile: ' + e.message);
+      renderProfiles();
+    }
+  }
+
+  function initProfileMenu() {
+    const current = document.getElementById('profileCurrent');
+    const newForm = document.getElementById('profileNewForm');
+    const newTriggerWrap = document.getElementById('profileNewTriggerWrap');
+    const newName = document.getElementById('profileNewName');
+    if (!current || !newForm) return;
+
+    current.addEventListener('click', () => {
+      const open = document.getElementById('profilePanel').hidden;
+      setProfilePanel(open);
+    });
+
+    document.getElementById('profileNewOpen').addEventListener('click', () => {
+      newForm.hidden = false;
+      if (newTriggerWrap) newTriggerWrap.hidden = true;
+      newName.value = '';
+      showProfileError('');
+      newName.focus();
+    });
+
+    const closeNew = () => {
+      newForm.hidden = true;
+      if (newTriggerWrap) newTriggerWrap.hidden = false;
+    };
+    document.getElementById('profileNewCancel').addEventListener('click', closeNew);
+    const submitNew = () => {
+      const name = newName.value.trim();
+      if (!name) { showProfileError('Name cannot be empty.'); return; }
+      createProfile(name).then(closeNew);
+    };
+    document.getElementById('profileNewSave').addEventListener('click', submitNew);
+    newName.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') submitNew();
+      else if (e.key === 'Escape') closeNew();
+    });
+
+    document.addEventListener('click', (e) => {
+      const menu = document.getElementById('profileMenu');
+      if (menu && !menu.contains(e.target)) setProfilePanel(false);
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') setProfilePanel(false);
+    });
+
+    loadProfiles();
+  }
 
 function showToast(text) {
   const stack = document.querySelectorAll('.toast').length;
@@ -1589,7 +1919,7 @@ function renderStats(stats) {
 }
 
 function checkModelStatus() {
-  fetch('/api/llm/status').then(r => r.json()).then(data => {
+  apiFetch('/api/llm/status').then(r => r.json()).then(data => {
     modelAvailable = !!data.available;
     if (data.available) return;
     $('modelBanner').classList.add('show');
@@ -1629,7 +1959,7 @@ async function sendChat() {
       $('chatAnswer').style.display = 'block';
       $('chatCopyRow').style.display = 'flex';
     } else {
-      const res = await fetch('/api/llm/chat', {
+      const res = await apiFetch('/api/llm/chat', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ prompt })
@@ -1761,7 +2091,15 @@ if (urlDiff && document.querySelector(`.difficulty button[data-d="${urlDiff}"]`)
 nextQuestion();
 checkModelStatus();
 refreshReview();
-fetch('/api/stats').then(r => r.json()).then(renderStats).catch(() => {});
+function refreshStats() {
+  const e = profileEpoch;   // stale guard: drop late responses from an older profile
+  return apiFetch('/api/stats').then(r => r.json()).then(s => {
+    if (e !== profileEpoch) return;
+    renderStats(s);         // also re-renders the week chart from stats.history
+  }).catch(() => {});
+}
+refreshStats();
+initProfileMenu();
 
 // ============================ Exam mode ============================
 const EXAM_TOPICS = [
@@ -1802,7 +2140,8 @@ function applyExamChrome(){
   if (inExam) { examModePrevDisplay = examModePrevDisplay ?? kbd.style.display; kbd.style.display='none'; }
   else if (kbd) { kbd.style.display = examModePrevDisplay ?? ''; examModePrevDisplay = null; }
   examChromeApplied = inExam;
-  void lock; void hide;
+  const profBtn = $('profileCurrent');
+  if (profBtn) profBtn.disabled = examMode;
 }
 let examModePrevDisplay = null;
 let examChromeApplied = false;
@@ -1813,10 +2152,14 @@ function enterExamSetup(){
   applyExamChrome();
 }
 
-function leaveExamToPractice(){
+async function leaveExamToPractice(fromSetup){
   examMode = false;
   examShowCard('practice');
   applyExamChrome();
+  // Bug fix: returning from an exam left no practice question loaded, so the
+  // Submit button stayed disabled. Fetch a fresh question unless we are only
+  // backing out of the exam setup screen (nothing was started).
+  if (!fromSetup && (!busy || answered)) await nextQuestion();
 }
 
 function startExamClock(){
@@ -1841,7 +2184,7 @@ function startExamClock(){
 function stopExamClock(){ if (examTimer) { clearInterval(examTimer); examTimer = null; } }
 
 async function examApi(path, opts){
-  const res = await fetch(path, opts);
+  const res = await apiFetch(path, opts);
   let body = null;
   try { body = await res.json(); } catch(e) {}
   return { status: res.status, body };
@@ -1856,12 +2199,12 @@ async function startExam(){
     body: JSON.stringify({ topics, count, minutes })
   });
   if (status !== 200) {
-    alert((body && (body.error || body.message)) || 'Could not start the exam');
+    showToast((body && (body.error || body.message)) || 'Could not start the exam');
     return;
   }
   exam = { id: body.id, count: body.count, ends_at: body.ends_at };
   examAnswered = 0;
-  localStorage.setItem('activeExam', JSON.stringify(exam));
+  localStorage.setItem(activeExamKey(), JSON.stringify(exam));
   await enterExamRunning();
 }
 
@@ -1911,7 +2254,7 @@ async function examSubmitAnswer(){
   }
 }
 
-function clearActiveExam(){ localStorage.removeItem('activeExam'); }
+function clearActiveExam(){ localStorage.removeItem(activeExamKey()); }
 
 function examFinishFetchReport(){
   stopExamClock();
@@ -1955,13 +2298,15 @@ async function openExamReport(examId){
 }
 
 async function loadPastExams(){
+  const e = profileEpoch;
   const { status, body } = await examApi('/api/exams');
   const card = $('examList');
+  if (e !== profileEpoch) return; // profile changed mid-flight; drop stale response
   if (status !== 200 || !Array.isArray(body) || body.length === 0) { card.style.display='none'; return; }
-  $('examListRows').innerHTML = body.map(e =>
+  $('examListRows').innerHTML = body.map(x =>
     `<div class="row" style="display:flex;justify-content:space-between;align-items:center;padding:6px 0">
-       <span>#${e.id} — ${e.correct}/${e.total} — ${e.created_at}</span>
-       <button class="ghost" data-view-exam="${e.id}">View</button>
+       <span>#${x.id} — ${x.correct}/${x.total} — ${x.created_at}</span>
+       <button class="ghost" data-view-exam="${x.id}">View</button>
      </div>`).join('');
   $('examListRows').querySelectorAll('[data-view-exam]').forEach(b=>{
     b.addEventListener('click', ()=> openExamReport(parseInt(b.dataset.viewExam,10)));
@@ -1970,7 +2315,7 @@ async function loadPastExams(){
 }
 
 async function resumeExam(){
-  const raw = localStorage.getItem('activeExam');
+  const raw = localStorage.getItem(activeExamKey());
   if (!raw) return false;
   try { exam = JSON.parse(raw); } catch(e) { clearActiveExam(); return false; }
   if (!exam || !exam.id || !exam.ends_at) { clearActiveExam(); return false; }
@@ -1983,7 +2328,7 @@ async function resumeExam(){
 
 // wire exam buttons
 $('examBtn').addEventListener('click', enterExamSetup);
-$('examSetupBack').addEventListener('click', leaveExamToPractice);
+$('examSetupBack').addEventListener('click', () => leaveExamToPractice(true));
 $('examStartBtn').addEventListener('click', startExam);
 $('examSubmitBtn').addEventListener('click', examSubmitAnswer);
 $('examAnswer').addEventListener('keydown', e=>{ if (e.key === 'Enter') { e.preventDefault(); examSubmitAnswer(); } });

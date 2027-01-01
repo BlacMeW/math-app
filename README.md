@@ -24,6 +24,7 @@ Offline algebra & calculus practice web app for students, with a built-in **Nanb
 | 🔽 Model download guidance | In-app banner with download link + status endpoint |
 | 🔢 Visual math rendering | LaTeX notation rendered visually with KaTeX, XSS-safe |
 | 📴 Fully offline | No CDN, no telemetry; works on a disconnected machine |
+| 👨‍🎓 Multiple student profiles | Create, rename and delete profiles; stats, review queue and past exams are tracked per profile. Requests carry an `X-Profile-Id` header (defaults to profile 1). |
 
 All question answers are **integers**, which keeps grading simple and unambiguous.
 
@@ -137,6 +138,12 @@ All request/response bodies are JSON. Static frontend files are served from `sta
 | POST | `/api/answer` | `{"prompt", "user_answer", ...}` | Grade the answer, record to DB; returns `{"correct", "stats"}` |
 | POST | `/api/plot` | plot request body | Generate plot data for graphing |
 | GET | `/api/stats` | — | Aggregate progress statistics |
+| GET | `/api/profiles` | — | List all student profiles |
+| POST | `/api/profiles` | `{"name": "..."}` (1–30 chars) | Create a profile; returns 409 if the name already exists, 400 if `name` is missing |
+| PATCH | `/api/profiles/{id}` | `{"name": "..."}` (1–30 chars) | Rename a profile; returns 409 on duplicate, 400 on missing name |
+| DELETE | `/api/profiles/{id}` | — | Delete a profile; profile 1 cannot be deleted |
+
+All data endpoints accept an optional `X-Profile-Id` request header to scope data to a specific profile. When the header is missing the request defaults to profile 1. A non-numeric value returns **400**; a numeric but unknown profile ID returns **404**.
 
 Valid `topic` values (12): `algebra`, `derivatives`, `limits`, `integrals`, `linear_algebra`, `vectors`, `sequences`, `optimization`, `probability`, `systems`, `trig`, `polynomials`.
 

@@ -5,7 +5,7 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, patch, post},
     Json, Router,
 };
 use llm::Chunk;
@@ -152,6 +152,54 @@ fn parse_topic_difficulty(
         None => Topic::Algebra,
     };
     Ok((t, d))
+}
+
+/// Resolve the active student profile from the `X-Profile-Id` header.
+///
+/// Missing header → profile 1 (backwards compatible). Non-numeric → 400.
+/// Numeric but unknown profile → 404.
+async fn resolve_profile(
+    headers: &axum::http::HeaderMap,
+    db: &Db,
+) -> Result<i64, (StatusCode, Json<serde_json::Value>)> {
+    let raw = match headers.get("x-profile-id") {
+        Some(value) => match value.to_str() {
+            Ok(s) => s.trim().to_string(),
+            Err(_) => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": "invalid profile id"})),
+                ))
+            }
+        },
+        None => return Ok(1),
+    };
+    let id: i64 = match raw.parse::<i64>() {
+        Ok(id) => id,
+        Err(_) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "invalid profile id"})),
+            ))
+        }
+    };
+    let exists: Option<i64> = sqlx::query_scalar("SELECT id FROM profiles WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&db.0)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "failed to check profile"})),
+            )
+        })?;
+    match exists {
+        Some(_) => Ok(id),
+        None => Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "profile not found"})),
+        )),
+    }
 }
 
 /// Rule-based question generator that also returns the exact numeric
@@ -405,7 +453,15 @@ async fn new_question(
     .into_response()
 }
 
-async fn answer(State(state): State<AppState>, Json(req): Json<AnswerReq>) -> impl IntoResponse {
+async fn answer(
+    headers: axum::http::HeaderMap,
+    State(state): State<AppState>,
+    Json(req): Json<AnswerReq>,
+) -> axum::response::Response {
+    let profile_id = match resolve_profile(&headers, &state.db).await {
+        Ok(id) => id,
+        Err((status, body)) => return (status, body).into_response(),
+    };
     let difficulty = match Difficulty::parse(&req.difficulty) {
         Some(d) => d,
         None => {
@@ -435,6 +491,7 @@ async fn answer(State(state): State<AppState>, Json(req): Json<AnswerReq>) -> im
     if let Err(e) = state
         .db
         .record(
+            profile_id,
             difficulty,
             topic,
             &req.prompt,
@@ -455,10 +512,16 @@ async fn answer(State(state): State<AppState>, Json(req): Json<AnswerReq>) -> im
         // Best-effort: a failure here must not break normal answering.
         let _ = state
             .db
-            .add_mistake(topic, &req.difficulty, &req.prompt, req.correct_answer)
+            .add_mistake(
+                profile_id,
+                topic,
+                &req.difficulty,
+                &req.prompt,
+                req.correct_answer,
+            )
             .await;
     }
-    match state.db.stats().await {
+    match state.db.stats(profile_id).await {
         Ok(stats) => Json(AnswerResp { correct, stats }).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -468,8 +531,15 @@ async fn answer(State(state): State<AppState>, Json(req): Json<AnswerReq>) -> im
     }
 }
 
-async fn stats(State(state): State<AppState>) -> impl IntoResponse {
-    match state.db.stats().await {
+async fn stats(
+    headers: axum::http::HeaderMap,
+    State(state): State<AppState>,
+) -> axum::response::Response {
+    let profile_id = match resolve_profile(&headers, &state.db).await {
+        Ok(id) => id,
+        Err((status, body)) => return (status, body).into_response(),
+    };
+    match state.db.stats(profile_id).await {
         Ok(stats) => Json(stats).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -481,10 +551,17 @@ async fn stats(State(state): State<AppState>) -> impl IntoResponse {
 
 /// GET /api/review/next — the oldest due review card (without its answer)
 /// and how many cards are due.
-async fn review_next(State(state): State<AppState>) -> impl IntoResponse {
+async fn review_next(
+    headers: axum::http::HeaderMap,
+    State(state): State<AppState>,
+) -> axum::response::Response {
+    let profile_id = match resolve_profile(&headers, &state.db).await {
+        Ok(id) => id,
+        Err((status, body)) => return (status, body).into_response(),
+    };
     match async {
-        let card = state.db.review_next().await?;
-        let due = state.db.review_due_count().await?;
+        let card = state.db.review_next(profile_id).await?;
+        let due = state.db.review_due_count(profile_id).await?;
         let card_json = card.map(|c| {
             serde_json::json!({
                 "id": c.id,
@@ -509,10 +586,15 @@ async fn review_next(State(state): State<AppState>) -> impl IntoResponse {
 /// POST /api/review/answer — grade a review answer against the answer
 /// stored in the database. Unknown card ids get a 404.
 async fn review_answer(
+    headers: axum::http::HeaderMap,
     State(state): State<AppState>,
     Json(req): Json<ReviewAnswerReq>,
-) -> impl IntoResponse {
-    let card = match state.db.card_by_id(req.id).await {
+) -> axum::response::Response {
+    let profile_id = match resolve_profile(&headers, &state.db).await {
+        Ok(id) => id,
+        Err((status, body)) => return (status, body).into_response(),
+    };
+    let card = match state.db.card_by_id(profile_id, req.id).await {
         Ok(Some(card)) => card,
         Ok(None) => {
             return (
@@ -530,7 +612,7 @@ async fn review_answer(
         }
     };
     let correct = req.answer.fract() == 0.0 && req.answer as i64 == card.answer;
-    if let Err(e) = state.db.review_grade(req.id, correct).await {
+    if let Err(e) = state.db.review_grade(profile_id, req.id, correct).await {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": e.to_string()})),
@@ -542,6 +624,7 @@ async fn review_answer(
     if let Err(e) = state
         .db
         .record(
+            profile_id,
             difficulty,
             &card.topic,
             &card.prompt,
@@ -557,9 +640,14 @@ async fn review_answer(
         )
             .into_response();
     }
-    match state.db.stats().await {
+    match state.db.stats(profile_id).await {
         Ok(stats) => {
-            let done = state.db.review_due_count().await.unwrap_or(0) == 0;
+            let done = state
+                .db
+                .review_due_count(profile_id)
+                .await
+                .unwrap_or(0)
+                == 0;
             Json(serde_json::json!({"correct": correct, "stats": stats, "done": done}))
                 .into_response()
         }
@@ -743,9 +831,14 @@ struct ExamAnswerReq {
 /// POST /api/exam — start a timed exam. Validates topics, count (5..=20)
 /// and minutes (1..=60); invalid input gets a 400.
 async fn create_exam(
+    headers: axum::http::HeaderMap,
     State(state): State<AppState>,
     Json(req): Json<CreateExamReq>,
 ) -> axum::response::Response {
+    let profile_id = match resolve_profile(&headers, &state.db).await {
+        Ok(id) => id,
+        Err((status, body)) => return (status, body).into_response(),
+    };
     if req.topics.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -774,7 +867,7 @@ async fn create_exam(
         )
             .into_response();
     }
-    let id = match state.db.create_exam(&req.topics, req.count, req.minutes).await {
+    let id = match state.db.create_exam(profile_id, &req.topics, req.count, req.minutes).await {
         Ok(id) => id,
         Err(e) => {
             return (
@@ -786,7 +879,7 @@ async fn create_exam(
     };
     // Report the server-computed deadline so the client counts down
     // against the server clock.
-    let ends_at = match state.db.exam_row(id).await {
+    let ends_at = match state.db.exam_row(profile_id, id).await {
         Ok(Some((_, ends_at, _))) => ends_at,
         _ => String::new(),
     };
@@ -801,10 +894,15 @@ async fn create_exam(
 /// GET /api/exam/{id}/question — the current unanswered question, without
 /// the answer. Time-up exams are closed out and then refused with a 409.
 async fn exam_question(
+    headers: axum::http::HeaderMap,
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> axum::response::Response {
-    let row = match state.db.exam_row(id).await {
+    let profile_id = match resolve_profile(&headers, &state.db).await {
+        Ok(id) => id,
+        Err((status, body)) => return (status, body).into_response(),
+    };
+    let row = match state.db.exam_row(profile_id, id).await {
         Ok(Some(row)) => row,
         Ok(None) => {
             return (
@@ -821,15 +919,15 @@ async fn exam_question(
                 .into_response()
         }
     };
-    if state.db.exam_expired(id).await.unwrap_or(false) {
-        let _ = state.db.finish_unanswered(id).await;
+    if state.db.exam_expired(profile_id, id).await.unwrap_or(false) {
+        let _ = state.db.finish_unanswered(profile_id, id).await;
         return (
             StatusCode::CONFLICT,
             Json(serde_json::json!({"error": "exam is over"})),
         )
             .into_response();
     }
-    match state.db.current_question(id).await {
+    match state.db.current_question(profile_id, id).await {
         Ok(Some(q)) => Json(serde_json::json!({
             "index": q.idx,
             "count": row.0,
@@ -855,11 +953,16 @@ async fn exam_question(
 /// Graded answers count in the normal stats/streak, and wrong ones are
 /// added to Review mistakes.
 async fn exam_answer(
+    headers: axum::http::HeaderMap,
     State(state): State<AppState>,
     Path(id): Path<i64>,
     Json(req): Json<ExamAnswerReq>,
 ) -> axum::response::Response {
-    match state.db.exam_row(id).await {
+    let profile_id = match resolve_profile(&headers, &state.db).await {
+        Ok(id) => id,
+        Err((status, body)) => return (status, body).into_response(),
+    };
+    match state.db.exam_row(profile_id, id).await {
         Ok(Some(_)) => {}
         Ok(None) => {
             return (
@@ -876,8 +979,8 @@ async fn exam_answer(
                 .into_response()
         }
     }
-    if state.db.exam_expired(id).await.unwrap_or(false) {
-        let _ = state.db.finish_unanswered(id).await;
+    if state.db.exam_expired(profile_id, id).await.unwrap_or(false) {
+        let _ = state.db.finish_unanswered(profile_id, id).await;
         return (
             StatusCode::CONFLICT,
             Json(serde_json::json!({"error": "exam is over"})),
@@ -885,7 +988,7 @@ async fn exam_answer(
             .into_response();
     }
     let given = req.answer as i64;
-    let outcome = match state.db.answer_question(id, req.index, given).await {
+    let outcome = match state.db.answer_question(profile_id, id, req.index, given).await {
         Ok(Some(outcome)) => outcome,
         Ok(None) => {
             return (
@@ -912,7 +1015,7 @@ async fn exam_answer(
             let difficulty = Difficulty::parse(&g.difficulty).unwrap_or(Difficulty::Medium);
             if let Err(e) = state
                 .db
-                .record(difficulty, &g.topic, &g.prompt, g.answer, given, g.correct)
+                .record(profile_id, difficulty, &g.topic, &g.prompt, g.answer, given, g.correct)
                 .await
             {
                 return (
@@ -923,7 +1026,7 @@ async fn exam_answer(
             }
             if !g.correct {
                 if let Err(e) =
-                    state.db.add_mistake(&g.topic, &g.difficulty, &g.prompt, g.answer).await
+                    state.db.add_mistake(profile_id, &g.topic, &g.difficulty, &g.prompt, g.answer).await
                 {
                     return (
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -940,10 +1043,15 @@ async fn exam_answer(
 /// GET /api/exam/{id}/report — results for a finished exam; 409 while the
 /// exam is still running, 404 for an unknown exam id.
 async fn exam_report(
+    headers: axum::http::HeaderMap,
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> axum::response::Response {
-    match state.db.exam_report(id).await {
+    let profile_id = match resolve_profile(&headers, &state.db).await {
+        Ok(id) => id,
+        Err((status, body)) => return (status, body).into_response(),
+    };
+    match state.db.exam_report(profile_id, id).await {
         Ok(db::ExamReportOutcome::Over(report)) => Json(report).into_response(),
         Ok(db::ExamReportOutcome::Running) => (
             StatusCode::CONFLICT,
@@ -964,14 +1072,188 @@ async fn exam_report(
 }
 
 /// GET /api/exams — the last 10 finished exams, newest first.
-async fn list_exams(State(state): State<AppState>) -> axum::response::Response {
-    match state.db.recent_exams().await {
+async fn list_exams(
+    headers: axum::http::HeaderMap,
+    State(state): State<AppState>,
+) -> axum::response::Response {
+    let profile_id = match resolve_profile(&headers, &state.db).await {
+        Ok(id) => id,
+        Err((status, body)) => return (status, body).into_response(),
+    };
+    match state.db.recent_exams(profile_id).await {
         Ok(exams) => Json(exams).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": e.to_string()})),
         )
             .into_response(),
+    }
+}
+
+/// Trim and validate a profile name: 1..=30 characters after trimming.
+///
+/// Counts `chars`, not bytes, so Myanmar names of up to 30 characters pass.
+/// Returns the trimmed name or `None` when invalid.
+fn valid_profile_name(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 30 {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+#[derive(Deserialize)]
+struct ProfileNameReq {
+    name: Option<String>,
+}
+
+async fn list_profiles(State(state): State<AppState>) -> impl IntoResponse {
+    match state.db.list_profiles().await {
+        Ok(profiles) => Json(serde_json::json!({ "profiles": profiles })).into_response(),
+        Err(e) => {
+            eprintln!("list_profiles error: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "failed to list profiles"})),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn create_profile(
+    State(state): State<AppState>,
+    Json(req): Json<ProfileNameReq>,
+) -> Response {
+    let name = match valid_profile_name(req.name.as_deref().unwrap_or("")) {
+        Some(name) => name,
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "name must be 1 to 30 characters"})),
+            )
+                .into_response()
+        }
+    };
+    if state.db.find_name_conflict(&name, None).await.unwrap_or(true) {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": "profile name already exists"})),
+        )
+            .into_response();
+    }
+    match state.db.create_profile(&name).await {
+        Ok(id) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({ "id": id, "name": name })),
+        )
+            .into_response(),
+        Err(e) => {
+            eprintln!("create_profile error: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "failed to create profile"})),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn rename_profile(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(req): Json<ProfileNameReq>,
+) -> Response {
+    let name = match valid_profile_name(req.name.as_deref().unwrap_or("")) {
+        Some(name) => name,
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "name must be 1 to 30 characters"})),
+            )
+                .into_response()
+        }
+    };
+    match state.db.profile_exists(id).await {
+        Ok(false) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "profile not found"})),
+            )
+                .into_response()
+        }
+        Ok(true) => {}
+        Err(e) => {
+            eprintln!("rename_profile lookup error: {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "failed to rename profile"})),
+            )
+                .into_response();
+        }
+    }
+    if state
+        .db
+        .find_name_conflict(&name, Some(id))
+        .await
+        .unwrap_or(true)
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": "profile name already exists"})),
+        )
+            .into_response();
+    }
+    match state.db.rename_profile(id, &name).await {
+        Ok(()) => Json(serde_json::json!({ "id": id, "name": name })).into_response(),
+        Err(e) => {
+            eprintln!("rename_profile error: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "failed to rename profile"})),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn delete_profile_route(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    if id == 1 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "cannot delete default profile"})),
+        )
+            .into_response();
+    }
+    match state.db.profile_exists(id).await {
+        Ok(false) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "profile not found"})),
+            )
+                .into_response()
+        }
+        Ok(true) => {}
+        Err(e) => {
+            eprintln!("delete_profile lookup error: {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "failed to delete profile"})),
+            )
+                .into_response();
+        }
+    }
+    match state.db.delete_profile(id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => {
+            eprintln!("delete_profile error: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "failed to delete profile"})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -997,6 +1279,8 @@ fn router(state: AppState) -> Router {
         .route("/api/exam/{id}/question", get(exam_question))
         .route("/api/exam/{id}/answer", post(exam_answer))
         .route("/api/exam/{id}/report", get(exam_report))
+        .route("/api/profiles", get(list_profiles).post(create_profile))
+        .route("/api/profiles/{id}", patch(rename_profile).delete(delete_profile_route))
         .fallback_service(ServeDir::new("static"))
         .with_state(state)
 }
@@ -1041,7 +1325,7 @@ mod tests {
     use sqlx::SqlitePool;
     use tower::ServiceExt;
 
-    async fn test_app() -> AppState {
+    pub(super) async fn test_app() -> AppState {
         let db = Db::open("sqlite::memory:").await.unwrap();
         AppState {
             db: Arc::new(db),
@@ -1694,7 +1978,7 @@ mod tests {
             )
             .await;
         }
-        assert_eq!(state.db.review_due_count().await.unwrap(), 1);
+        assert_eq!(state.db.review_due_count(1).await.unwrap(), 1);
         let rows = card_rows(&state).await;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].1, 1); // box
@@ -1876,7 +2160,7 @@ mod tests {
     #[tokio::test]
     async fn review_answer_counts_once_in_stats() {
         let state = test_app().await;
-        let before = state.db.stats().await.unwrap();
+        let before = state.db.stats(1).await.unwrap();
         let app = router(state.clone());
         post_json(
             app.clone(),
@@ -1896,7 +2180,7 @@ mod tests {
             json!({"id": id, "answer": 4}),
         )
         .await;
-        let after = state.db.stats().await.unwrap();
+        let after = state.db.stats(1).await.unwrap();
         // exactly one extra attempt (the review answer), from total 1 (the wrong practice answer)
         assert_eq!(after.total, before.total + 2);
         assert_eq!(body["stats"]["total"], after.total);
@@ -1945,9 +2229,9 @@ mod tests {
         let db = Db::open(&format!("sqlite:{}", path.display()))
             .await
             .unwrap();
-        assert_eq!(db.stats().await.unwrap().total, 1);
-        db.add_mistake("algebra", "easy", "2+2?", 4).await.unwrap();
-        assert_eq!(db.review_due_count().await.unwrap(), 1);
+        assert_eq!(db.stats(1).await.unwrap().total, 1);
+        db.add_mistake(1, "algebra", "easy", "2+2?", 4).await.unwrap();
+        assert_eq!(db.review_due_count(1).await.unwrap(), 1);
         let _ = std::fs::remove_file(&path);
     }
     // ---------- exam mode ----------
@@ -2342,5 +2626,431 @@ mod tests {
         let arr = list.as_array().unwrap();
         assert!(arr.len() <= 10, "list too long: {list}");
         assert_eq!(arr[0]["id"], c, "newest finished exam must come first: {list}");
+    }
+}
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    /// Deletes the temp database file even when an assertion fails mid-test.
+    struct TempDb(std::path::PathBuf);
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    async fn send(
+        app: axum::Router,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        profile: Option<&str>,
+    ) -> (axum::http::StatusCode, Value) {
+        let mut builder = Request::builder().method(method).uri(path);
+        if let Some(p) = profile {
+            builder = builder.header("x-profile-id", p);
+        }
+        let payload = match &body {
+            Some(v) => {
+                builder = builder.header("content-type", "application/json");
+                Body::from(v.to_string())
+            }
+            None => Body::empty(),
+        };
+        let res = app.oneshot(builder.body(payload).unwrap()).await.unwrap();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, value)
+    }
+
+    async fn post(app: axum::Router, path: &str, body: Value) -> (axum::http::StatusCode, Value) {
+        send(app, "POST", path, Some(body), None).await
+    }
+
+    async fn get(app: axum::Router, path: &str, profile: Option<&str>) -> (axum::http::StatusCode, Value) {
+        send(app, "GET", path, None, profile).await
+    }
+
+    async fn delete(app: axum::Router, path: &str) -> (axum::http::StatusCode, Value) {
+        send(app, "DELETE", path, None, None).await
+    }
+
+    async fn patch(app: axum::Router, path: &str, body: Value) -> (axum::http::StatusCode, Value) {
+        send(app, "PATCH", path, Some(body), None).await
+    }
+
+    async fn profile_id(db: &Db, name: &str) -> i64 {
+        sqlx::query_scalar::<_, i64>("SELECT id FROM profiles WHERE name = ?1")
+            .bind(name)
+            .fetch_one(&db.0)
+            .await
+            .unwrap()
+    }
+
+    /// Creates a profile through the API and returns its id.
+    async fn create_profile(app: axum::Router, db: &Db, name: &str) -> i64 {
+        let (status, body) = post(app, "/api/profiles", json!({"name": name})).await;
+        assert!(
+            status == axum::http::StatusCode::CREATED || status == axum::http::StatusCode::OK,
+            "create profile {name} failed with {status}: {body}"
+        );
+        profile_id(db, name).await
+    }
+
+    #[tokio::test]
+    async fn migration_from_old_database() {
+        // Same pattern as the pre-existing old-database test: a file under
+        // target/ opened via the plain "sqlite:<path>" form.
+        let path = std::path::PathBuf::from("target")
+            .join(format!("math-app-test-migration-{}.db", std::process::id()));
+        let _guard = TempDb(path.clone());
+        let url = format!("sqlite:{}", path.display());
+
+        // Build a database from before the profiles feature: old attempts (no
+        // topic column), old review_cards with UNIQUE (prompt, answer) but with
+        // the topic/difficulty columns that the current migration rebuild expects,
+        // and no exams table at all.
+        {
+            // Creating the file with std::fs first mirrors the pre-existing
+            // old-database test: it avoids any sandbox issue around sqlite
+            // creating new files.
+            std::fs::File::create(&path).unwrap();
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect(&url)
+                .await
+                .unwrap();
+            sqlx::query(
+                "CREATE TABLE attempts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    difficulty TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    answer INTEGER NOT NULL,
+                    given INTEGER NOT NULL,
+                    correct INTEGER NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+                )",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "CREATE TABLE review_cards (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    topic TEXT NOT NULL,
+                    difficulty TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    answer INTEGER NOT NULL,
+                    box INTEGER NOT NULL,
+                    due TEXT NOT NULL,
+                    UNIQUE (prompt, answer)
+                )",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            for i in 1..=5 {
+                sqlx::query(
+                    "INSERT INTO attempts (difficulty, prompt, answer, given, correct)
+                     VALUES ('easy', ?1, 2, 1, 0)",
+                )
+                .bind(format!("old prompt {i}"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            sqlx::query(
+                "INSERT INTO review_cards (id, topic, difficulty, prompt, answer, box, due)
+                 VALUES (7, 'algebra', 'easy', 'card seven', 42, 3, '2020-01-01')",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO review_cards (id, topic, difficulty, prompt, answer, box, due)
+                 VALUES (9, 'algebra', 'medium', 'card nine', 7, 1, '2021-06-15')",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            pool.close().await;
+        }
+
+        let db = Db::open(&url).await.expect("migration should succeed");
+        assert_old_data_survives(&db).await;
+
+        // Opening again (app restart) must be a no-op, not an error or data loss.
+        let db2 = Db::open(&url).await.expect("second migration should succeed");
+        assert_old_data_survives(&db2).await;
+    }
+
+    async fn assert_old_data_survives(db: &Db) {
+        let attempts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM attempts")
+            .fetch_one(&db.0)
+            .await
+            .unwrap();
+        assert_eq!(attempts, 5);
+        let not_default: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM attempts WHERE profile_id != 1")
+            .fetch_one(&db.0)
+            .await
+            .unwrap();
+        assert_eq!(not_default, 0);
+
+        let card7: (i64, i64, i64, String) = sqlx::query_as(
+            "SELECT id, box, profile_id, due FROM review_cards WHERE id = 7",
+        )
+        .fetch_one(&db.0)
+        .await
+        .unwrap();
+        assert_eq!(card7, (7, 3, 1, "2020-01-01".to_string()));
+        let card9: (i64, i64, i64, String) = sqlx::query_as(
+            "SELECT id, box, profile_id, due FROM review_cards WHERE id = 9",
+        )
+        .fetch_one(&db.0)
+        .await
+        .unwrap();
+        assert_eq!(card9, (9, 1, 1, "2021-06-15".to_string()));
+
+        let default_name: String = sqlx::query_scalar("SELECT name FROM profiles WHERE id = 1")
+            .fetch_one(&db.0)
+            .await
+            .unwrap();
+        assert_eq!(default_name, "Default");
+    }
+
+    #[tokio::test]
+    async fn profile_status_codes() {
+        let state = super::tests::test_app().await;
+        let app = router(state.clone());
+
+        // Empty name -> 400
+        let (status, _) = post(app.clone(), "/api/profiles", json!({"name": ""})).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+
+        // 31 characters -> 400
+        let (status, _) = post(app.clone(), "/api/profiles", json!({"name": "a".repeat(31)})).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+
+        // Duplicate name ignoring case -> 409
+        let (status, _) = post(app.clone(), "/api/profiles", json!({"name": "Alice"})).await;
+        assert!(status.is_success(), "Alice create failed with {status}");
+        let (status, _) = post(app.clone(), "/api/profiles", json!({"name": "alice"})).await;
+        assert_eq!(status, axum::http::StatusCode::CONFLICT);
+
+        // Rename a missing profile -> 404
+        let (status, _) = patch(app.clone(), "/api/profiles/999999", json!({"name": "Ghost"})).await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+
+        // Deleting the default profile -> 400
+        let (status, _) = delete(app.clone(), "/api/profiles/1").await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+
+        // Non-numeric profile header -> 400
+        let (status, _) = get(app.clone(), "/api/stats", Some("abc")).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+
+        // Unknown profile header -> 404
+        let (status, _) = get(app.clone(), "/api/stats", Some("999")).await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+    }
+    /// Header-aware helper: always sets `x-profile-id`, for the data endpoints
+    /// where the profile has to be spelled out on every call.
+    async fn send_p(
+        app: axum::Router,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        profile: &str,
+    ) -> (axum::http::StatusCode, Value) {
+        send(app, method, path, body, Some(profile)).await
+    }
+
+    fn pid(id: i64) -> String {
+        id.to_string()
+    }
+
+    /// A local copy of `tests::start_exam` that carries the profile header.
+    async fn start_exam_p(app: axum::Router, profile: &str, topics: Value) -> i64 {
+        let (status, body) = send_p(
+            app,
+            "POST",
+            "/api/exam",
+            Some(json!({"topics": topics, "count": 5, "minutes": 10})),
+            profile,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "start exam failed: {body}");
+        body["id"].as_i64().unwrap()
+    }
+
+    /// A wrong answer recorded for `profile`; returns the response body.
+    async fn wrong_answer(app: axum::Router, profile: &str, prompt: &str) -> Value {
+        let (status, body) = send_p(
+            app,
+            "POST",
+            "/api/answer",
+            Some(json!({
+                "difficulty": "easy",
+                "topic": "algebra",
+                "prompt": prompt,
+                "answer": 1,
+                "correct_answer": 2,
+            })),
+            profile,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "answer failed: {body}");
+        body
+    }
+
+    async fn stats_total(app: axum::Router, profile: &str) -> i64 {
+        let (status, body) = send_p(app, "GET", "/api/stats", None, profile).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "stats failed: {body}");
+        body["total"].as_i64().unwrap()
+    }
+
+    async fn review_due(app: axum::Router, profile: &str) -> i64 {
+        let (status, body) = send_p(app, "GET", "/api/review/next", None, profile).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "review failed: {body}");
+        body["due"].as_i64().unwrap()
+    }
+
+    /// Lists the exam ids visible to `profile`.
+    async fn exam_ids(app: axum::Router, profile: &str) -> Vec<i64> {
+        let (status, body) = send_p(app, "GET", "/api/exams", None, profile).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "exams failed: {body}");
+        let items = body.as_array().cloned().unwrap_or_else(|| body["exams"].as_array().cloned().unwrap_or_default());
+        items.iter().filter_map(|e| e["id"].as_i64()).collect()
+    }
+
+    /// Answers every question of `exam` under `profile`, so the exam becomes
+    /// finished and shows up in /api/exams (which lists only finished exams).
+    /// Uses a fixed wrong answer; no need to read the stored key back.
+    async fn finish_exam_p(app: axum::Router, exam: i64, profile: &str) {
+        for idx in 0..5 {
+            let (status, body) = send_p(
+                app.clone(),
+                "POST",
+                &format!("/api/exam/{exam}/answer"),
+                Some(json!({"index": idx, "answer": -1})),
+                profile,
+            )
+            .await;
+            assert_eq!(status, axum::http::StatusCode::OK, "answer {idx}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stats_review_exams_are_isolated_between_profiles() {
+        let state = super::tests::test_app().await;
+        let app = router(state.clone());
+        let a = create_profile(app.clone(), &state.db, "Alice").await;
+        let b = create_profile(app.clone(), &state.db, "Bob").await;
+
+        // A records one answer; the other profile must not see it.
+        wrong_answer(app.clone(), &pid(a), "iso prompt").await;
+        assert_eq!(stats_total(app.clone(), &pid(a)).await, 1);
+        assert_eq!(stats_total(app.clone(), &pid(b)).await, 0);
+
+        // A wrong answer creates a review card for A only.
+        assert_eq!(review_due(app.clone(), &pid(a)).await, 1);
+        assert_eq!(review_due(app.clone(), &pid(b)).await, 0);
+
+        // An exam started AND finished by A is invisible to B; /api/exams only
+        // lists finished exams, so the exam must be completed first.
+        let exam = start_exam_p(app.clone(), &pid(a), json!(["algebra"])).await;
+        finish_exam_p(app.clone(), exam, &pid(a)).await;
+        assert!(exam_ids(app.clone(), &pid(a)).await.contains(&exam));
+        assert!(!exam_ids(app.clone(), &pid(b)).await.contains(&exam));
+    }
+
+    #[tokio::test]
+    async fn same_card_storable_by_both_profiles() {
+        let state = super::tests::test_app().await;
+        let app = router(state.clone());
+        let a = create_profile(app.clone(), &state.db, "Alice").await;
+        let b = create_profile(app.clone(), &state.db, "Bob").await;
+
+        // Identical prompt+answer under both profiles: the UNIQUE constraint on
+        // review_cards has to include profile_id or the second insert is lost.
+        wrong_answer(app.clone(), &pid(a), "shared prompt").await;
+        wrong_answer(app.clone(), &pid(b), "shared prompt").await;
+
+        assert_eq!(review_due(app.clone(), &pid(a)).await, 1);
+        assert_eq!(review_due(app.clone(), &pid(b)).await, 1);
+        let cards: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM review_cards WHERE prompt = 'shared prompt'")
+            .fetch_one(&state.db.0)
+            .await
+            .unwrap();
+        assert_eq!(cards, 2);
+    }
+
+    #[tokio::test]
+    async fn delete_profile_keeps_other_profiles_data() {
+        let state = super::tests::test_app().await;
+        let app = router(state.clone());
+        let b = create_profile(app.clone(), &state.db, "Bob").await;
+        wrong_answer(app.clone(), &pid(b), "doomed prompt").await;
+        assert_eq!(stats_total(app.clone(), &pid(b)).await, 1);
+
+        let (status, _) = delete(app.clone(), &format!("/api/profiles/{b}")).await;
+        assert!(status == axum::http::StatusCode::OK || status == axum::http::StatusCode::NO_CONTENT);
+
+        // Profile 1 keeps its (empty) data, and the deleted profile's id is gone.
+        assert_eq!(stats_total(app.clone(), &pid(1)).await, 0);
+        let (status, _) = send_p(app.clone(), "GET", "/api/stats", None, &pid(b)).await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn other_profiles_exam_ids_give_404() {
+        let state = super::tests::test_app().await;
+        let app = router(state.clone());
+        let a = create_profile(app.clone(), &state.db, "Alice").await;
+        let b = create_profile(app.clone(), &state.db, "Bob").await;
+        let exam = start_exam_p(app.clone(), &pid(a), json!(["algebra"])).await;
+
+        let (status, _) = send_p(app.clone(), "GET", &format!("/api/exam/{exam}/question"), None, &pid(b)).await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+
+        let (status, _) = send_p(
+            app.clone(),
+            "POST",
+            &format!("/api/exam/{exam}/answer"),
+            Some(json!({"index": 0, "answer": 1})),
+            &pid(b),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+
+        let (status, _) = send_p(app.clone(), "GET", &format!("/api/exam/{exam}/report"), None, &pid(b)).await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+
+        // The owner still gets through.
+        let (status, _) = send_p(app.clone(), "GET", &format!("/api/exam/{exam}/question"), None, &pid(a)).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn missing_name_is_400() {
+        let state = super::tests::test_app().await;
+        let app = router(state.clone());
+
+        let (status, _) = post(app.clone(), "/api/profiles", json!({})).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+
+        let b = create_profile(app.clone(), &state.db, "Bob").await;
+        let (status, _) = patch(app.clone(), &format!("/api/profiles/{b}"), json!({})).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+
+        // A well-formed PATCH on a profile that does exist still works.
+        let (status, _) = patch(app.clone(), &format!("/api/profiles/{b}"), json!({"name": "Bobby"})).await;
+        assert!(status.is_success(), "rename failed with {status}");
     }
 }
