@@ -1074,7 +1074,7 @@ document.querySelectorAll('.difficulty button[data-d]').forEach(btn => {
 
 // Keyboard shortcuts: [ / ] cycles topics, 1/2/3 sets difficulty,
 // n = next question, h = hint, e = explain, r = review, / = focus answer,
-// Enter after a correct review answer = next card.
+// Enter after a correct answer = next question; in review mode = next card.
 document.addEventListener('keydown', (e) => {
   const t = e.target.tagName;
   if (t === 'INPUT' || t === 'TEXTAREA' || e.target.id === 'graph') return;
@@ -1103,7 +1103,14 @@ document.addEventListener('keydown', (e) => {
     e.preventDefault();
     $('answer').focus();
   } else if (e.key === 'Enter') {
-    if (!busy && $('feedback').className === 'feedback ok' && $('answer').value.trim() !== '') $('submitBtn').click();
+    if (t === 'BUTTON') return;
+    if (busy) return;
+    if (reviewMode) {
+      if ($('feedback').className === 'feedback ok' && $('answer').value.trim() !== '') $('submitBtn').click();
+    } else if ($('feedback').className === 'feedback ok' && $('submitBtn').disabled) {
+      $('feedback').textContent = ''; $('feedback').className = 'feedback';
+      nextQuestion();
+    }
   }
 });
 
@@ -1161,7 +1168,7 @@ $('explainBtn').addEventListener('click', async () => {
 });
 
 $('submitBtn').addEventListener('click', () => {
-  if (busy) return;
+  if (busy || $('submitBtn').disabled) return;
   if (!current) { nextQuestion(); return; }
   const raw = $('answer').value.trim();
   if (raw === '') {
@@ -1294,6 +1301,7 @@ async function exitReview() {
 $('reviewBtn').addEventListener('click', () => { if (!reviewMode) enterReview(); });
 
 $('retryBtn').addEventListener('click', () => {
+  answered = false; $('submitBtn').disabled = false;
   $('feedback').textContent = ''; $('feedback').className = 'feedback';
   $('wrongActions').style.display = 'none';
   $('answer').value = ''; $('answer').focus();
@@ -1311,6 +1319,7 @@ async function nextQuestion() {
   $('hint').textContent = ''; $('answer').value = '';
   $('explanation').textContent = ''; $('explanation').style.display = 'none';
   $('wrongActions').style.display = 'none';
+  $('retryBtn').style.display = '';
   pendingVisual = null;
   hideVisual();
   $('explainBtn').disabled = true;
@@ -1356,27 +1365,28 @@ async function submit(given) {
     });
     const data = await res.json();
     answered = true;
-    $('explainBtn').disabled = false;
-    // Now that the question has been answered, the graph/steps may appear.
-    try {
-      if (pendingVisual) showVisual(pendingVisual);
-    } catch (e) { /* a broken visual must not block answering */ }
     if (data.correct) {
       $('feedback').textContent = 'Correct! 🎉';
       $('feedback').className = 'feedback ok';
+      try { if (pendingVisual) showVisual(pendingVisual); } catch (e) { /* visual must not block */ }
+      $('explainBtn').disabled = false;
+      $('wrongActions').style.display = '';
+      $('retryBtn').style.display = 'none';
+      $('submitBtn').disabled = true;
     } else {
       wrongAttempts += 1;
+      $('feedback').className = 'feedback bad';
       if (wrongAttempts >= 2) {
         $('feedback').textContent = 'Not quite — the answer was ' + current.answer;
+        try { if (pendingVisual) showVisual(pendingVisual); } catch (e) { /* visual must not block */ }
+        $('explainBtn').disabled = false;
       } else {
         $('feedback').textContent = 'Not quite — try again.';
       }
-      $('feedback').className = 'feedback bad';
       $('wrongActions').style.display = '';
       refreshReview();
     }
     renderStats(data.stats);
-    if (data.correct) await nextQuestion();
   } catch {
     $('feedback').textContent = 'Network error — try again';
     $('feedback').className = 'feedback bad';
@@ -1418,9 +1428,11 @@ function renderWeekChart(history, goal) {
 }
 
 function showToast(text) {
+  const stack = document.querySelectorAll('.toast').length;
   const toast = document.createElement('div');
   toast.className = 'toast';
   toast.textContent = text;
+  toast.style.top = (24 + stack * 56) + 'px';
   document.body.appendChild(toast);
   setTimeout(() => toast.remove(), 3400);
 }
