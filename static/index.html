@@ -3132,6 +3132,23 @@ function calcTokenize(src) {
           j = d;
         }
       }
+      // Sliders are single letters only, so a two-letter run is a product and is
+      // split into one token per letter: "ax" -> a*x, "bx" -> b*x, "xy" -> x*y,
+      // and "ax^2" -> a*x^2, with the implicit-multiplication pass in calcCompile
+      // inserting the "*".
+      // A longer unknown name ("sine", "cosine") is NOT split: its letters would
+      // each become a slider and a typo would silently plot a product, so it is
+      // left whole and reports Unknown function or variable.
+      // Names the calculator already knows are never split, which is what keeps
+      // "sin", "sqrt", "pi", "ln", "tau", "log2" and "x_y" working as written.
+      if (name.length === 2
+        && CALC_FNS1[name] === undefined && CALC_FNS2[name] === undefined
+        && !Object.prototype.hasOwnProperty.call(CALC_CONSTS, name)
+        && /^[a-z]{2}$/.test(name)) {
+        toks.push({ t: 'name', v: name[0] });
+        toks.push({ t: 'name', v: name[1] });
+        i = j; continue;
+      }
       toks.push({ t: 'name', v: name });
       i = j; continue;
     }
@@ -3402,6 +3419,11 @@ function calcFreeParams(src, opts) {
     if (skipY && v === 'y') return;
     if (Object.prototype.hasOwnProperty.call(CALC_CONSTS, v)) return;
     if (CALC_FNS1[v] !== undefined) return;
+    // Sliders are single letters only. A longer name is not a slider: registering
+    // it would make the parser treat it as a parameter ("sine(x)" would plot as
+    // sine*x), while the user wrote a function they expect to exist. Leaving it out
+    // makes the compiler report Unknown function or variable "sine" instead.
+    if (v.length !== 1) return;
     if (out.indexOf(v) < 0) out.push(v);
   });
   return out;
@@ -3677,7 +3699,6 @@ function calcImplicitBranches(lhsSrc, rhsSrc, cache) {
 
 // Register any slider parameters an expression introduces, defaulting new names to 1.
 function calcRegisterParams(names) {
-  const before = calcParamNames.slice().sort().join(',');
   names.forEach((n) => {
     if (calcParamNames.indexOf(n) < 0) calcParamNames.push(n);
     if (typeof CALC_PARAM_VALUES[n] !== 'number') CALC_PARAM_VALUES[n] = 1;
@@ -3687,10 +3708,13 @@ function calcRegisterParams(names) {
   // in place keeps them live without disturbing any snapshot in flight.
   Object.keys(calcCurrentParams).forEach((k) => { delete calcCurrentParams[k]; });
   calcParamNames.forEach((n) => { calcCurrentParams[n] = CALC_PARAM_VALUES[n]; });
-  // Changing the registered set is the signal to refresh the slider panel:
-  // typing in an expression must make sliders appear/disappear live.
-  const after = calcParamNames.join(',');
-  if (before !== after && typeof document !== 'undefined' && $('calcSliders')) calcRenderSliders();
+  // This function must NOT refresh the slider panel itself. It runs while an item is
+  // still being built, i.e. before the item is in calcItems, and calcRenderSliders
+  // drops any registered name that no item uses yet -- so rendering here would
+  // immediately delete the very slider that was just added. After a reload that made
+  // a saved expression fail with 'Unknown function or variable "a"'. Callers that need
+  // the panel updated (applyExpr, calcSetParam, ...) call calcRenderSliders once the
+  // item is registered in the list.
 }
 
 // Compile one item's expression; sets item.kind / item.fn / item.err.
@@ -3917,6 +3941,11 @@ function calcZoomAround(anchor, factor) {
   calcView.x_max = anchor.x + (1 - rx) * nw;
   calcView.y_min = anchor.y - ry * nh;
   calcView.y_max = anchor.y + (1 - ry) * nh;
+  // Zooming moves every point relative to the cursor, so an open (x, y) tip would
+  // keep pointing at the old screen position. Every zoom route (the +/- buttons, the
+  // keyboard keys, the wheel and a pinch) funnels through here, so dismissing it once
+  // covers all of them.
+  calcHideTip();
   calcChanged();
 }
 
@@ -4285,8 +4314,10 @@ function drawCalcGraph() {
       const paramKey = (item.pnames || []).map((n) => n + '=' + calcCurrentParams[n]).join(',');
       const cache = item.trackCache;
       let ysList;
+      let tangents;
       if (cache && cache.src === item.expr && cache.view === viewKey && cache.params === paramKey) {
         ysList = cache.ysList;
+        tangents = cache.tangents || [];
       } else {
         ysList = [];
         for (let i = 0; i <= N; i++) {
@@ -4295,26 +4326,80 @@ function drawCalcGraph() {
           try { roots = item.branches(x); } catch (e) { roots = null; }
           ysList.push(roots ? roots.map((r) => r.y) : null);
         }
-        item.trackCache = { src: item.expr, view: viewKey, params: paramKey, ysList: ysList };
+        // Close the arc where two branches meet tangentially.
+        // The nearest-neighbour join only looks at adjacent columns, and the two arcs of
+        // a circle meet exactly at the tangent x (+-r, 0): a lone root sits on the tangent
+        // column, its two-root neighbour stops short of it (at x = 2.983 the roots are
+        // +-0.316), and the far side has no solutions at all. The join never sees those
+        // three columns as one event, so the circle draws with a notch at (+-3, 0).
+        // For each such meeting, bisect for the exact tangent x and let the join extend
+        // both arcs into that point.
+        // Nothing here fires for a genuine break: "1/x" at 0 and "sqrt(x)" below 0 have
+        // no solutions on a whole column, so a lone-root column never borders a
+        // two-root column there.
+        tangents = []; // {i, x, y} - column i's lone root closes at this point
+        const findTangent = (i) => {
+          // The pair merges between columns i and i+1. Always retreating from the
+          // two-root side, so the bisection converges on the tangency rather than
+          // wandering into empty space.
+          let lo = Math.min(i, i + 1), hi = Math.max(i, i + 1);
+          for (let k = 0; k < 60; k++) {
+            const mid = (lo + hi) / 2;
+            let r;
+            try { r = item.branches(xMin + spanX * mid / N); } catch (e) { r = null; }
+            if (r && r.length >= 2) lo = mid; else hi = mid;
+          }
+          return xMin + spanX * (lo + hi) / 2 / N;
+        };
+        for (let i = 0; i < ysList.length - 1; i++) {
+          const cur = ysList[i], nxt = ysList[i + 1];
+          // Only a lone <-> pair swap is a tangency. A column that loses every root
+          // ("1/x", "sqrt") is a real break and must stay broken. The last column is
+          // excluded so a curve leaving the window is not read as a tangency.
+          if (cur && cur.length === 1 && nxt && nxt.length >= 2) {
+            tangents.push({ i: i, x: findTangent(i), y: cur[0] });
+          } else if (cur && cur.length >= 2 && (!nxt || nxt.length === 1)) {
+            tangents.push({ i: i + 1, x: findTangent(i), y: nxt && nxt.length === 1 ? nxt[0] : cur[0] });
+          }
+        }
+        item.trackCache = { src: item.expr, view: viewKey, params: paramKey, ysList: ysList, tangents: tangents };
       }
       const tracks = [];
       const tol = spanY;
+      // Extra point per column: where a lone root closes into the neighbouring arc run.
+      // Keyed by column index so both a 1 -> 2 and a 2 -> 1 meeting are handled the same
+      // way, whichever side of the tangency the scan found.
+      const tanByCol = {};
+      tangents.forEach((t) => { tanByCol[t.i] = t; });
+      const colX = (i) => xMin + spanX * i / N;
       for (let i = 0; i < ysList.length; i++) {
         const ys = ysList[i];
         if (!ys || !ys.length) continue;
-        const x = xMin + spanX * i / N;
-        ys.forEach((y) => {
+        const x = colX(i);
+        const tan = tanByCol[i];
+        // Lay out this column's points in ascending x so a track stays monotonic:
+        // the tangent point sits on the far side of the column when the lone root opens
+        // into a pair to the right, and on the near side when it came from a pair to
+        // the left.
+        const extra = tan ? { y: tan.y, x: tan.x } : null;
+        const pts = ys.map((y) => ({ y: y, x: x }));
+        if (extra) {
+          if (extra.x < x) pts.unshift(extra); else pts.push(extra);
+        }
+        pts.forEach((p) => {
           let best = null, bestD = Infinity;
           for (let t = 0; t < tracks.length; t++) {
             const tr = tracks[t];
             if (tr.endI !== i - 1) continue;
-            const d = Math.abs(tr.ys[tr.ys.length - 1] - y);
+            const d = Math.abs(tr.ys[tr.ys.length - 1] - p.y);
             if (d < bestD) { bestD = d; best = tr; }
           }
-          if (best && bestD <= tol) { best.ys.push(y); best.xs.push(x); best.endI = i; }
-          else { tracks.push({ xs: [x], ys: [y], endI: i }); }
+          if (best && bestD <= tol) { best.ys.push(p.y); best.xs.push(p.x); best.endI = i; }
+          else { tracks.push({ xs: [p.x], ys: [p.y], endI: i }); }
         });
       }
+      // Drop a track that never reached its tangent point: drawing it would put a stray
+      // stub across the gap the curve is meant to have.
       tracks.forEach((track) => {
         if (track.ys.length < 2) return;
         ctx.beginPath();
@@ -4322,6 +4407,30 @@ function drawCalcGraph() {
         for (let k = 1; k < track.ys.length; k++) ctx.lineTo(px(track.xs[k]), py(track.ys[k]));
         ctx.stroke();
       });
+
+      // Close an arc whose two branches merge and vanish between two columns.
+      for (let i = 0; i < ysList.length - 1; i++) {
+        const L = ysList[i], R = ysList[i + 1];
+        const nL = L ? L.length : 0, nR = R ? R.length : 0;
+        if (!((nL === 2 && nR === 0) || (nL === 0 && nR === 2))) continue;
+        const ys = nL === 2 ? L : R;
+        let on = nL === 2 ? i : i + 1, off = nL === 2 ? i + 1 : i, last = ys;
+        for (let k = 0; k < 50; k++) {
+          const mid = (on + off) / 2;
+          let r;
+          try { r = item.branches(xMin + spanX * mid / N); } catch (e) { r = null; }
+          if (r && r.length === 2) { on = mid; last = [r[0].y, r[1].y]; }
+          else if (r && r.length === 1) { on = mid; last = [r[0].y, r[0].y]; break; }
+          else off = mid;
+        }
+        if (Math.abs(last[0] - last[1]) > spanY * 0.01) continue; // a real break
+        const x0 = xMin + spanX * (nL === 2 ? i : i + 1) / N;
+        ctx.beginPath();
+        ctx.moveTo(px(x0), py(ys[0]));
+        ctx.lineTo(px(xMin + spanX * on / N), py((last[0] + last[1]) / 2));
+        ctx.lineTo(px(x0), py(ys[1]));
+        ctx.stroke();
+      }
       return;
     }
 
@@ -4775,7 +4884,10 @@ function attachCalcInteraction() {
   window.addEventListener('resize', () => drawCalcGraph());
 
   // Restore the saved function list once layout has settled so the canvas has a width.
-  requestAnimationFrame(() => { calcLoadList(); calcRenderList(); drawCalcGraph(); });
+  // calcRenderSliders runs here, after calcLoadList, because the sliders panel has to
+  // be rebuilt from the restored items: calcRegisterParams no longer renders (see its
+  // comment), and rendering before the items are in calcItems would prune every name.
+  requestAnimationFrame(() => { calcLoadList(); calcRenderList(); calcRenderSliders(); drawCalcGraph(); });
 })();
 
 </script>

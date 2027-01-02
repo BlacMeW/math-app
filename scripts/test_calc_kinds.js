@@ -6,7 +6,7 @@ const b = html.indexOf('// Next unused palette color');
 if (a < 0 || b < 0) throw new Error('markers not found');
 const body = html.slice(a, b);
 const stub = ['const $ = () => null;','const localStorage = { getItem: () => null, setItem: () => {} };','const requestAnimationFrame = () => {};','const CALC_PARAM_VALUES = {};','const CALC_PALETTE = ["#0b62d6", "#e53935"];','const calcItems = [];','const calcParamNames = [];','let calcCurrentParams = {};'].join(String.fromCharCode(10));
-const factory = new Function(stub + body + '\nconst setParams = (o) => { calcCurrentParams = o; };\nreturn { calcCompile: calcCompile, calcFreeParams: calcFreeParams, calcMakeItem: calcMakeItem, calcImplicitBranches: calcImplicitBranches, CALC_PARAM_VALUES: CALC_PARAM_VALUES, currentParams: function(){ return calcCurrentParams; }, setParams: setParams };\n');
+const factory = new Function(stub + body + '\nconst setParams = (o) => { calcCurrentParams = o; };\nreturn { calcCompile: calcCompile, calcTokenize: calcTokenize, calcFreeParams: calcFreeParams, calcMakeItem: calcMakeItem, calcImplicitBranches: calcImplicitBranches, CALC_PARAM_VALUES: CALC_PARAM_VALUES, currentParams: function(){ return calcCurrentParams; }, setParams: setParams };\n');
 const M = factory();
 let fails = 0;
 function ok(label, cond, extra) {
@@ -104,6 +104,41 @@ if (it.fn) ok('t^2+a reads t from slider', Math.abs(it.fn(5) - (9 + 2)) < 1e-9, 
 let threwT = false;
 try { M.calcCompile('sine(x)', []); } catch (e) { threwT = true; }
 ok('unknown function sine(x) throws', threwT);
+console.log('--- multi-letter names (bug 4): a run of letters is a product ---');
+// Sliders are single letters, so "ax" must mean a*x, not a variable called "ax".
+ok('ax^2 free params -> [a]', JSON.stringify(M.calcFreeParams('ax^2')) === '["a"]', JSON.stringify(M.calcFreeParams('ax^2')));
+it = M.calcMakeItem('ax^2', true, 0);
+ok('ax^2 -> fn with slider a only', it.kind === 'fn' && !it.err && JSON.stringify(it.pnames) === '["a"]', it.kind + ' err=' + it.err + ' pnames=' + JSON.stringify(it.pnames));
+ok('ax^2 has no slider named "ax"', it.pnames.indexOf('ax') < 0, JSON.stringify(it.pnames));
+// The split must really multiply: a=2 at x=3 is 2*9 = 18.
+M.CALC_PARAM_VALUES.a = 2;
+M.setParams(Object.assign({}, M.CALC_PARAM_VALUES));
+if (it.fn) ok('ax^2 at x=3 with a=2 is 18', Math.abs(it.fn(3) - 18) < 1e-9, it.fn ? String(it.fn(3)) : 'nofn');
+ok('bx free params -> [b]', JSON.stringify(M.calcFreeParams('bx')) === '["b"]', JSON.stringify(M.calcFreeParams('bx')));
+ok('2ax free params -> [a]', JSON.stringify(M.calcFreeParams('2ax')) === '["a"]', JSON.stringify(M.calcFreeParams('2ax')));
+// "xy = 1" is x*y = 1, not an unknown letter called "xy". x is the graph variable,
+// so calcFreeParams only reports y as a slider; the split is visible in the token list.
+ok('xy tokenises as x*y', JSON.stringify(M.calcTokenize('xy').map((t) => t.v)) === '["x","y"]', JSON.stringify(M.calcTokenize('xy').map((t) => t.v)));
+ok('xy free params -> [y]', JSON.stringify(M.calcFreeParams('xy')) === '["y"]', JSON.stringify(M.calcFreeParams('xy')));
+ok('xy=1 relation has no "xy" slider', M.calcMakeItem('xy = 1', true, 0).pnames.indexOf('xy') < 0, JSON.stringify(M.calcMakeItem('xy = 1', true, 0).pnames));
+M.setParams({ x: 2, y: 3 });
+ok('xy at x=4, y=3 is 12', Math.abs(M.calcCompile('xy', ['x','y'], { yVar: true })(4, 3) - 12) < 1e-9, String(M.calcCompile('xy', ['x','y'], { yVar: true })(4, 3)));
+// A name of 3+ letters that the calculator does not know stays one name: error, no slider.
+it = M.calcMakeItem('sine(x)', true, 0);
+ok('sine(x) -> error, no slider', !!it.err && it.fn === null, 'err=' + it.err + ' pnames=' + JSON.stringify(it.pnames));
+ok('sine(x) has no slider letter', it.pnames.filter((n) => /^[a-z]$/.test(n)).length === 0, JSON.stringify(it.pnames));
+ok('sine(x) message names the name', /sine/.test(it.err || ''), it.err);
+let threwSin = false;
+try { M.calcCompile('sine(x)', []); } catch (e) { threwSin = true; }
+ok('sine(x) throws Unknown function or variable', threwSin);
+// Built-ins must never be split into letters.
+ok('pi*x free params -> []', M.calcFreeParams('pi*x').length === 0, JSON.stringify(M.calcFreeParams('pi*x')));
+ok('ln(e) free params -> []', M.calcFreeParams('ln(e)').length === 0, JSON.stringify(M.calcFreeParams('ln(e)')));
+ok('sin(x) free params -> []', M.calcFreeParams('sin(x)').length === 0, JSON.stringify(M.calcFreeParams('sin(x)')));
+ok('pi*x at 1 is pi', Math.abs(M.calcCompile('pi*x')(1) - Math.PI) < 1e-9, String(M.calcCompile('pi*x')(1)));
+ok('ln(e) at 0 is 1', Math.abs(M.calcCompile('ln(e)')(0) - 1) < 1e-9, String(M.calcCompile('ln(e)')(0)));
+ok('tau/2 at 0 is pi', Math.abs(M.calcCompile('tau/2')(0) - Math.PI) < 1e-9, String(M.calcCompile('tau/2')(0)));
+ok('log2(8) still 3', Math.abs(M.calcCompile('log2(8)')(0) - 3) < 1e-9, String(M.calcCompile('log2(8)')(0)));
 console.log('--- regressions ---');
 ok('x^2-4 at 3 = 5', Math.abs(M.calcCompile('x^2 - 4')(3) - 5) < 1e-9);
 ok('e^(-x^2) at 0 = 1', Math.abs(M.calcCompile('e^(-x^2)')(0) - 1) < 1e-9);
