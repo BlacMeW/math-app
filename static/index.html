@@ -780,6 +780,8 @@
             <button data-geo-tool="midpoint" type="button">Midpoint</button>
             <button data-geo-tool="perp" type="button">Perpendicular</button>
             <button data-geo-tool="parallel" type="button">Parallel</button>
+            <button data-geo-tool="pbisector" type="button">Bisector</button>
+            <button data-geo-tool="reflect" type="button">Reflect</button>
             <button data-geo-tool="distance" type="button">Distance</button>
             <button data-geo-tool="intersect" type="button">Intersect</button>
             <button data-geo-tool="angle" type="button">Angle</button>
@@ -4968,7 +4970,7 @@ function geoSnapshot() {
 // Types whose p holds only point ids: [id, id] or [id, id, id].
 const GEO_POINT_TYPE = { segment: true, line: true, circle: true, midpoint: true, distance: true, angle: true };
 // How many point ids each figure type expects (polygon varies, checked separately).
-const GEO_PLEN = { segment: 2, line: 2, circle: 2, midpoint: 2, distance: 2, angle: 3, perp: 2, parallel: 2, polygon: 3, intersect: 2 };
+const GEO_PLEN = { segment: 2, line: 2, circle: 2, midpoint: 2, distance: 2, angle: 3, perp: 2, parallel: 2, polygon: 3, intersect: 2, pbisector: 2, reflect: 2 };
 // Types whose second id is a line figure rather than a point.
 const GEO_LINE_REF = { perp: true, parallel: true };
 // Which types count as lines when a tool needs a line to build on.
@@ -4976,10 +4978,11 @@ function geoIsLine(o) { return !!o && (o.type === 'line' || o.type === 'segment'
 
 // Figures that stand for a single location but store no coordinates of their
 // own: a midpoint is the average of its parents, an intersect the crossing of
-// two of them. Both are derived, so geoPointXY computes them on demand and
-// they follow their parents without any bookkeeping.
+// two of them, a reflection the mirror image of a point across a line. All are
+// derived, so geoPointXY computes them on demand and they follow their parents
+// without any bookkeeping.
 function geoIsPointLike(o) {
-  return !!o && (o.type === 'point' || o.type === 'midpoint' || o.type === 'intersect');
+  return !!o && (o.type === 'point' || o.type === 'midpoint' || o.type === 'intersect' || o.type === 'reflect');
 }
 
 // A short, unambiguous name for any figure, used wherever a figure has to be
@@ -5030,6 +5033,16 @@ function geoLineXY(o) {
     if (ex === 0 && ey === 0) return null;
     return { a: c, b: { x: c.x + ex, y: c.y + ey } };
   }
+  if (o.type === 'pbisector') {
+    // The infinite line through the midpoint of the two points, perpendicular
+    // to the segment joining them.
+    const a = geoPointXY(geoFind((o.p || [])[0])), b = geoPointXY(geoFind((o.p || [])[1]));
+    if (!a || !b) return null;
+    if (a.x === b.x && a.y === b.y) return null;
+    const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+    const dx = b.x - a.x, dy = b.y - a.y;
+    return { a: { x: mx, y: my }, b: { x: mx - dy, y: my + dx } };
+  }
   return null;
 }
 
@@ -5079,6 +5092,17 @@ function geoPointXY(o) {
   // coordinates are the crossing recomputed every time: move a parent and the
   // mark is already in the new place, with nothing to update.
   if (o.type === 'intersect') return geoIntersectXY(geoFind((o.p || [])[0]), geoFind((o.p || [])[1]));
+  // A reflection is the mirror image of its point across its mirror line, also
+  // recomputed every time so it follows both parents when either moves.
+  if (o.type === 'reflect') {
+    const c = geoPointXY(geoFind((o.p || [])[0])), line = geoLineXY(geoFind((o.p || [])[1]));
+    if (!c || !line) return null;
+    const dx = line.b.x - line.a.x, dy = line.b.y - line.a.y;
+    const len2 = dx * dx + dy * dy;
+    if (!len2) return null;
+    const t = ((c.x - line.a.x) * dx + (c.y - line.a.y) * dy) / len2;
+    return { x: 2 * (line.a.x + t * dx) - c.x, y: 2 * (line.a.y + t * dy) - c.y };
+  }
   return null;
 }
 
@@ -5162,6 +5186,15 @@ function geoBodyNearest(x, y, tol) {
         const ux = o.type === 'perp' ? -ly : lx, uy = o.type === 'perp' ? lx : ly;
         if (len) d = Math.abs((x - c.x) * uy - (y - c.y) * ux) / len;
       }
+    } else if (o.type === 'pbisector') {
+      const l = geoLineXY(o);
+      if (l) {
+        const dx = l.b.x - l.a.x, dy = l.b.y - l.a.y, len = Math.hypot(dx, dy);
+        if (len) d = Math.abs((x - l.a.x) * dy - (y - l.a.y) * dx) / len;
+      }
+    } else if (o.type === 'reflect') {
+      const c = geoPointXY(o);
+      if (c) d = Math.hypot(c.x - x, c.y - y);
     }
     if (d !== null && d <= bestD) { best = o; bestD = d; }
   });
@@ -5293,6 +5326,43 @@ function geoClick(tool, x, y, tol) {
     geoPending = null;
     geoSnapshot();
     const obj = { id: geoNextNumericId++, type: tool, label: geoNextLabel(), p: [pend.id, pend.line] };
+    geoObjects.push(obj);
+    return { id: obj.id, shape: obj };
+  }
+  if (tool === 'pbisector') {
+    // Two clicks: any two points. Clicking the same point twice makes no figure.
+    const hit = geoNearest(x, y, tol);
+    if (!geoPending) {
+      if (!hit) geoSnapshot();                  // the new point is the change
+      const id = geoResolvePoint(tool, x, y, tol);
+      geoPending = { type: tool, id: id };
+      return { id: id, shape: null };
+    }
+    const first = geoPending;
+    geoPending = null;
+    if (hit && hit.id === first.id) return null; // same point twice: no figure
+    geoSnapshot();
+    const id2 = geoResolvePoint(tool, x, y, tol);
+    const obj = { id: geoNextNumericId++, type: 'pbisector', label: geoNextLabel(), p: [first.id, id2] };
+    geoObjects.push(obj);
+    return { id: obj.id, shape: obj };
+  }
+  if (tool === 'reflect') {
+    // One point and one mirror line, clicked in either order, mirroring the
+    // perp/parallel flow: the point may be new, but a miss on the line waits
+    // rather than inventing a figure.
+    const pt = geoNearest(x, y, tol);
+    const line = pt ? null : geoLineNearest(x, y, tol);
+    const pend = geoPending && geoPending.type === tool ? geoPending : { type: tool };
+    if (line) pend.line = line.id;
+    else if (pt) pend.id = pt.id;
+    else if (pend.id !== undefined) return null;  // missed the line: keep waiting
+    else { geoSnapshot(); pend.id = geoResolvePoint(tool, x, y, tol); }
+    geoPending = pend;
+    if (pend.id === undefined || pend.line === undefined) return { id: pend.id || pend.line, shape: null };
+    geoPending = null;
+    geoSnapshot();
+    const obj = { id: geoNextNumericId++, type: 'reflect', label: geoNextLabel(), p: [pend.id, pend.line] };
     geoObjects.push(obj);
     return { id: obj.id, shape: obj };
   }
@@ -5483,6 +5553,9 @@ function geoSanitize() {
       const ps = o.p;
       if (o.type !== 'polygon' && ps.length !== GEO_PLEN[o.type]) return false;
       if (o.type === 'polygon') return ps.length >= 3 && ps.every((p) => ids[p]);
+      // A reflection needs its mirror line to survive; without it there is no
+      // position to draw at.
+      if (o.type === 'reflect') return !!(ids[ps[0]] && ids[ps[1]] && geoIsLine(geoFind(ps[1])));
       if (GEO_LINE_REF[o.type]) return ids[ps[0]] && geoIsLine(geoFind(ps[1]));
       // An intersect lives or dies with its crossing: if the two figures it was
       // built from are both still here but no longer meet — one was moved, or a
@@ -5533,6 +5606,8 @@ const GEO_HINTS = {
   midpoint: 'အမှတ် ၂ ခုနှိပ်ရင် အလယ်အမှတ် ထုတ်တယ် (ရွှေ့လို့မရ၊ တခြားပုံတွေမှာ သုံးလို့ရ)။',
   perp: 'အမှတ်တစ်ခုနဲ့ မျဉ်းတစ်ကြောင်းနှိပ်ရင် ထောင့်မှန်မျဉ်းဆွဲတယ်။',
   parallel: 'အမှတ်တစ်ခုနဲ့ မျဉ်းတစ်ကြောင်းနှိပ်ရင် အပြိုင်မျဉ်းဆွဲတယ်။',
+  pbisector: 'အမှတ် ၂ ခုနှိပ်ရင် ထောင့်မှန်တစ်ဝက်မျဉ်း (perpendicular bisector) ဆွဲတယ်။',
+  reflect: 'အမှတ်တစ်ခုနဲ့ ကြေးမုံမျဉ်းတစ်ကြောင်းနှိပ်ရင် ပြန်ကျူးရုပ် (reflection) ထုတ်တယ်။',
   distance: 'အမှတ် ၂ ခုနှိပ်ရင် အကွာအဝေးပြတယ်။',
   intersect: 'မျဉ်း/အပိုင်းအစ ၂ ကြောင်းကို တစ်ခုပြီးတစ်ခု နှိပ်ရင် ဖြတ်မှတ် ထုတ်တယ် (ရွှေ့လို့မရ)။',
   angle: 'အမှတ် ၃ ခုနှိပ်ပါ (အလယ်က ထောင့်စွန်း) — ဒီဂရီ ၀-၁၈၄ ထွက်တယ်။',
@@ -5679,6 +5754,44 @@ function geoDraw() {
       return;
     }
 
+    if (o.type === 'pbisector') {
+      // An infinite line, resolved through geoLineXY so it is shared with the
+      // intersect tool and the delete hit-test.
+      const l = geoLineXY(o);
+      if (l) drawInfinite(l.a.x, l.a.y, l.b.x, l.b.y);
+      return;
+    }
+
+    if (o.type === 'reflect') {
+      // The mirror image: a violet dot with a white rim like an intersect, plus
+      // a dashed guide from the original point to its image so the pairing reads.
+      const c = geoPointXY(o);
+      if (!c) return;
+      const orig = geoPointXY(geoFind(o.p[0]));
+      if (orig) {
+        const po = geoToPx(orig.x, orig.y), pc = geoToPx(c.x, c.y);
+        ctx.save();
+        ctx.setLineDash([4, 4]);
+        ctx.strokeStyle = '#7b1fa2';
+        ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.moveTo(po.x, po.y); ctx.lineTo(pc.x, pc.y); ctx.stroke();
+        ctx.restore();
+      }
+      const p = geoToPx(c.x, c.y);
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 4.5, 0, Math.PI * 2);
+      ctx.fillStyle = '#7b1fa2';
+      ctx.fill();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.fillStyle = '#111111';
+      ctx.font = 'bold 13px sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText(o.label, p.x + 8, p.y - 8);
+      return;
+    }
+
     if (o.type === 'midpoint') {
       const c = geoPointXY(o);
       if (!c) return;
@@ -5777,7 +5890,7 @@ function geoDraw() {
   geoObjects.forEach((o) => {
     if (o.type === 'point' || o.type === 'line' || o.type === 'polygon'
       || o.type === 'angle' || o.type === 'perp' || o.type === 'parallel'
-      || o.type === 'intersect') return;
+      || o.type === 'intersect' || o.type === 'pbisector' || o.type === 'reflect') return;
     const a = geoPointXY(geoFind(o.p[0])), b = geoPointXY(geoFind(o.p[1]));
     if (!a || !b) return;
     const v = geoMeasure(o);
@@ -5833,6 +5946,16 @@ function geoRenderList() {
       // geoFigureName already begins with this figure's own label, so repeating
       // it here read as "I Perp I ⊥ FG".
       text = (o.type === 'perp' ? 'Perp ' : 'Parallel ') + geoFigureName(o);
+    } else if (o.type === 'pbisector') {
+      const a = geoFind((o.p || [])[0]), b = geoFind((o.p || [])[1]);
+      if (!a || !b) return '';
+      text = 'Bisector ' + a.label + b.label;
+    } else if (o.type === 'reflect') {
+      const a = geoFind((o.p || [])[0]), line = geoFind((o.p || [])[1]);
+      if (!a || !line) return '';
+      const la = geoFind(line.p[0]), lb = geoFind(line.p[1]);
+      const mirror = la && lb ? la.label + lb.label : '?';
+      text = "Mirror " + a.label + ' across ' + mirror + ' = ' + o.label;
     } else if (o.type === 'intersect') {
       // The crossing is the useful part, so it is shown by coordinates, with the
       // two figures it came from named in full: a perpendicular or a parallel is

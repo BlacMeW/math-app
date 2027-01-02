@@ -595,5 +595,95 @@ const legacy = shapes('perp')[0];
 ok('an unlabelled perpendicular has no leading separator',
   M.geoFigureName(legacy) === 'AB', JSON.stringify(M.geoFigureName(legacy)));
 
+console.log('--- perpendicular bisector of A(0,0), B(4,0) is the vertical line x = 2 ---');
+M.geoReset();
+M.geoClick('point', 0, 0, 0.3);
+M.geoClick('point', 4, 0, 0.3);
+r = M.geoClick('pbisector', 0, 0, 0.3);
+ok('first click of bisector makes nothing yet', shapes('pbisector').length === 0);
+r = M.geoClick('pbisector', 4, 0, 0.3);
+ok('second click creates the bisector', shapes('pbisector').length === 1, JSON.stringify(M.geoObjects()));
+const bis = shapes('pbisector')[0];
+ok('bisector has its own label', !!bis.label, JSON.stringify(bis));
+const bb = M.geoBodyNearest(2, 7, 0.3);
+ok('bisector passes through (2, 7)',
+  near(M.geoIntersectXY(bis, { type: 'line', p: [find('A').id, find('B').id] }).y, 0)
+  && !!bb && bb.type === 'pbisector');
+// The bisector of a horizontal segment is vertical through the midpoint: check
+// the line directly by testing two points on it and one off it via the body pass.
+ok('bisector body hit at (2, 5)', !!M.geoBodyNearest(2, 5, 0.3) && M.geoBodyNearest(2, 5, 0.3).type === 'pbisector',
+  JSON.stringify(M.geoBodyNearest(2, 5, 0.3)));
+ok('bisector body miss at (3, 5)', !M.geoBodyNearest(3, 5, 0.3));
+// Moving B changes the midpoint, and the bisector follows without bookkeeping.
+M.geoMove(find('B').id, 6, 0);
+ok('bisector follows B: body hit at (3, 5)', !!M.geoBodyNearest(3, 5, 0.3) && M.geoBodyNearest(3, 5, 0.3).type === 'pbisector');
+
+console.log('--- reflection of A(1,0) across the vertical line x = 2 is (3,0) ---');
+M.geoReset();
+M.geoClick('point', 1, 0, 0.3);              // A: the point to mirror
+M.geoClick('point', 2, -3, 0.3);
+M.geoClick('point', 2, 3, 0.3);
+M.geoClick('segment', 2, -3, 0.3);           // a segment stands in as the mirror line
+M.geoClick('segment', 2, 3, 0.3);
+// A click that lands on neither a point nor a line waits rather than inventing
+// a figure: mirroring needs a real line to reflect across.
+M.geoClick('reflect', 10, 10, 0.3);
+ok('a miss on empty space creates nothing', shapes('reflect').length === 0, JSON.stringify(M.geoObjects()));
+M.geoClick('reflect', 1, 0, 0.3);            // the point, first
+r = M.geoClick('reflect', 2, 1, 0.3);        // then the mirror line
+ok('reflection created', shapes('reflect').length === 1, JSON.stringify(M.geoObjects()));
+// Miss path: after the pending point exists, a click that hits neither a point
+// nor the mirror must return null, leave the pending point intact, and must not
+// grow the undo stack (the first click already snapshotted the pending point).
+M.geoReset();
+M.geoClick('point', 1, 0, 0.3);
+M.geoClick('point', 2, -3, 0.3);
+M.geoClick('point', 2, 3, 0.3);
+M.geoClick('segment', 2, -3, 0.3);
+M.geoClick('segment', 2, 3, 0.3);
+M.geoClick('reflect', 5, 9, 0.3);            // empty space: creates pending point
+const dAfterPend = M.undoDepth();
+const miss = M.geoClick('reflect', 5, 4, 0.3); // off both point and mirror
+ok('reflect miss returns null', miss === null);
+ok('reflect miss keeps undo depth unchanged', M.undoDepth() === dAfterPend,
+   dAfterPend + ' -> ' + M.undoDepth());
+ok('reflect miss creates no figure', shapes('reflect').length === 0);
+M.geoClick('reflect', 1, 0, 0.3);            // pending point still consumable
+M.geoClick('reflect', 2, 1, 0.3);            // now hit the mirror
+ok('reflect works after a miss', shapes('reflect').length === 1, JSON.stringify(M.geoObjects()));
+
+const ref = shapes('reflect')[0];
+ok('reflection has its own label', !!ref.label, JSON.stringify(ref));
+const rc = M.geoPointXY(ref);
+ok('image is at (3, 0)', rc && near(rc.x, 3) && near(rc.y, 0), JSON.stringify(rc));
+// Line-first order too.
+M.geoReset();
+M.geoClick('point', 1, 0, 0.3);
+M.geoClick('point', 2, -3, 0.3);
+M.geoClick('point', 2, 3, 0.3);
+M.geoClick('segment', 2, -3, 0.3);
+M.geoClick('segment', 2, 3, 0.3);
+M.geoClick('reflect', 2, 0, 0.3);            // the line, first
+r = M.geoClick('reflect', 1, 0, 0.3);        // then the point
+ok('reflection created line-first', shapes('reflect').length === 1, JSON.stringify(M.geoObjects()));
+ok('image is at (3, 0) again', (() => { const c = M.geoPointXY(shapes('reflect')[0]); return c && near(c.x, 3) && near(c.y, 0); })());
+// The image follows the original point.
+M.geoMove(find('A').id, 1, 2);
+ok('image follows A to (3, 2)', (() => { const c = M.geoPointXY(shapes('reflect')[0]); return c && near(c.x, 3) && near(c.y, 2); })());
+// The image mark itself cannot be dragged, like a midpoint or an intersect.
+ok('the image cannot be moved', !M.geoMove(ref.id, 9, 9));
+// The body pass finds the image dot for the Delete tool.
+ok('body pass finds the image mark', (() => { const c = M.geoPointXY(shapes('reflect')[0]); const h = M.geoBodyNearest(c.x, c.y, 0.3); return !!h && h.type === 'reflect'; })());
+
+console.log('--- a saved reflection survives a reload; a broken one is dropped ---');
+const okSave = JSON.parse(JSON.stringify(M.geoObjects()));
+M.setObjects(okSave);
+M.geoSanitize();
+ok('a valid reflection survives geoSanitize', shapes('reflect').length === 1, JSON.stringify(M.geoObjects()));
+// Drop the mirror segment: the reflection has no position without it.
+M.setObjects(M.geoObjects().filter((o) => o.type !== 'segment'));
+M.geoSanitize();
+ok('a reflection without its mirror line is dropped', shapes('reflect').length === 0, JSON.stringify(M.geoObjects()));
+
 console.log(failures ? '\n' + failures + ' FAILURE(S)' : '\nAll geometry core tests passed.');
 process.exit(failures ? 1 : 0);
