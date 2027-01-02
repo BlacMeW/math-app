@@ -17,6 +17,7 @@ return {
   geoObjects: function () { return geoObjects; },
   setObjects: function (arr) { geoObjects = arr; },
   geoClick: geoClick, geoMove: geoMove, geoDelete: geoDelete,
+  geoBodyNearest: geoBodyNearest,
   geoUndo: geoUndo, geoRedo: geoRedo, geoMeasure: geoMeasure,
   geoNextLabel: geoNextLabel, geoReset: geoReset,
   undoDepth: function () { return geoUndoStack.length; },
@@ -244,6 +245,49 @@ M.geoClick('segment', 2, 2, 0.3);             // new point C
 const segOnM = shapes('segment')[0];
 ok('segment snaps to the midpoint', segOnM.p.indexOf(shapes('midpoint')[0].id) >= 0, JSON.stringify(segOnM));
 ok('segment from the midpoint measures 2', near(M.geoMeasure(segOnM), 2), String(M.geoMeasure(segOnM)));
+
+console.log('--- the delete tool finds the body of a new figure ---');
+// Mirrors the DOM-side geoDeleteNearest: a point under the cursor wins, else the
+// closest figure body.
+function deleteBody(x, y, tol) {
+  const hit = M.geoDeleteNearest ? M.geoDeleteNearest(x, y, tol)
+    : (function () { const b = M.geoBodyNearest(x, y, tol); return b ? M.geoDelete(b.id) : false; })();
+  return hit;
+}
+M.geoReset();
+// Polygon (0,0),(4,0),(4,3): click (4,1.5), on the right edge and far from any point.
+M.geoClick('polygon', 0, 0, 0.3);
+M.geoClick('polygon', 4, 0, 0.3);
+M.geoClick('polygon', 4, 3, 0.3);
+M.geoClick('polygon', 0, 0, 0.3);
+const polyId = shapes('polygon')[0].id;
+deleteBody(4, 1.5, 0.3);
+ok('clicking a polygon edge deletes the polygon', !M.geoObjects().some((o) => o.id === polyId), JSON.stringify(M.geoObjects().map((o) => o.type)));
+// Angle (1,0),(0,0),(0,1): click (0.5,0), on an arm and not on any vertex.
+M.geoReset();
+M.geoClick('angle', 1, 0, 0.3);
+M.geoClick('angle', 0, 0, 0.3);
+M.geoClick('angle', 0, 1, 0.3);
+const angId = shapes('angle')[0].id;
+deleteBody(0.5, 0, 0.2);
+ok('clicking an angle arm deletes the angle', !M.geoObjects().some((o) => o.id === angId), JSON.stringify(M.geoObjects().map((o) => o.type)));
+// Midpoint mark: M of (0,0)-(2,0) sits at (1,0); click closer to the mark than to any point.
+M.geoReset();
+M.geoClick('point', 0, 0, 0.3);
+M.geoClick('point', 2, 0, 0.3);
+M.geoClick('midpoint', 0, 0, 0.3);
+M.geoClick('midpoint', 2, 0, 0.3);
+const midId2 = shapes('midpoint')[0].id;
+deleteBody(1, 0, 0.15);
+ok('clicking the midpoint mark deletes the midpoint', !M.geoObjects().some((o) => o.id === midId2), JSON.stringify(M.geoObjects().map((o) => o.type)));
+// Circle rim: centre (0,0), rim (5,0); click (0,5) is on the rim and far from both
+// points, so the point pass cannot win before the body pass.
+M.geoReset();
+M.geoClick('circle', 0, 0, 0.3);
+M.geoClick('circle', 5, 0, 0.3);
+const cirId = shapes('circle')[0].id;
+deleteBody(0, 5, 0.3);
+ok('clicking the circle rim deletes the circle', !M.geoObjects().some((o) => o.id === cirId), JSON.stringify(M.geoObjects().map((o) => o.type)));
 
 console.log(failures ? '\n' + failures + ' FAILURE(S)' : '\nAll geometry core tests passed.');
 process.exit(failures ? 1 : 0);

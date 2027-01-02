@@ -5010,6 +5010,56 @@ function geoFind(id) {
   return null;
 }
 
+// Closest figure whose body (line, rim, edges, arms or marks) passes within
+// tol of (x, y), or null. Types without a geometric body (perpendicular/parallel
+// draw an infinite line but the point already carries the intent) are skipped.
+function geoBodyNearest(x, y, tol) {
+  let best = null, bestD = tol;
+  geoObjects.forEach((o) => {
+    if (o.type === 'point') return;
+    let d = null;
+    if (o.type === 'segment' || o.type === 'line') {
+      const a = geoPointXY((o.p || [])[0]), b = geoPointXY((o.p || [])[1]);
+      if (a && b) {
+        const dx = b.x - a.x, dy = b.y - a.y, len2 = dx * dx + dy * dy;
+        let t = len2 ? ((x - a.x) * dx + (y - a.y) * dy) / len2 : 0;
+        if (o.type === 'segment') t = Math.max(0, Math.min(1, t));
+        d = Math.hypot(a.x + t * dx - x, a.y + t * dy - y);
+      }
+    } else if (o.type === 'circle') {
+      const c = geoPointXY(geoFind((o.p || [])[0])), r = geoPointXY(geoFind((o.p || [])[1]));
+      if (c && r) d = Math.abs(Math.hypot(x - c.x, y - c.y) - Math.hypot(r.x - c.x, r.y - c.y));
+    } else if (o.type === 'polygon') {
+      const vs = (o.p || []).map((id) => geoPointXY(geoFind(id)));
+      if (vs.length >= 2 && !vs.some((v) => !v)) {
+        for (let i = 0; i < vs.length; i++) {
+          const a = vs[i], b = vs[(i + 1) % vs.length];
+          const dx = b.x - a.x, dy = b.y - a.y, len2 = dx * dx + dy * dy;
+          const t = len2 ? Math.max(0, Math.min(1, ((x - a.x) * dx + (y - a.y) * dy) / len2)) : 0;
+          const e = Math.hypot(a.x + t * dx - x, a.y + t * dy - y);
+          if (d === null || e < d) d = e;
+        }
+      }
+    } else if (o.type === 'angle') {
+      const v = geoPointXY(geoFind((o.p || [])[1]));
+      const a1 = geoPointXY(geoFind((o.p || [])[0])), a2 = geoPointXY(geoFind((o.p || [])[2]));
+      if (v && a1 && a2) {
+        [a1, a2].forEach((arm) => {
+          const dx = arm.x - v.x, dy = arm.y - v.y, len2 = dx * dx + dy * dy;
+          const t = len2 ? Math.max(0, Math.min(1, ((x - v.x) * dx + (y - v.y) * dy) / len2)) : 0;
+          const e = Math.hypot(v.x + t * dx - x, v.y + t * dy - y);
+          if (d === null || e < d) d = e;
+        });
+      }
+    } else if (o.type === 'midpoint' || o.type === 'distance') {
+      const c = geoPointXY(o);           // the mark itself: its midpoint / label spot
+      if (c) d = Math.hypot(c.x - x, c.y - y);
+    }
+    if (d !== null && d <= bestD) { best = o; bestD = d; }
+  });
+  return best;
+}
+
 // Closest existing point (or midpoint) within tol (world units), or null.
 function geoNearest(x, y, tol) {
   let best = null, bestD = tol;
@@ -5639,20 +5689,8 @@ function geoDeleteNearest(x, y, tol) {
   // Prefer a point under the cursor, else any figure whose body comes close.
   const hit = geoNearest(x, y, tol);
   if (hit) return geoDelete(hit.id);
-  let best = null, bestD = tol;
-  geoObjects.forEach((o) => {
-    if (o.type === 'point') return;
-    const a = geoFind(o.p[0]), b = geoFind(o.p[1]);
-    if (!a || !b) return;
-    const dx = b.x - a.x, dy = b.y - a.y, len2 = dx * dx + dy * dy;
-    let t = len2 ? ((x - a.x) * dx + (y - a.y) * dy) / len2 : 0;
-    if (o.type === 'segment') t = Math.max(0, Math.min(1, t));
-    const d = o.type === 'circle'
-      ? Math.abs(Math.hypot(x - a.x, y - a.y) - Math.hypot(b.x - a.x, b.y - a.y))
-      : Math.hypot(a.x + t * dx - x, a.y + t * dy - y);
-    if (d <= bestD) { best = o; bestD = d; }
-  });
-  return best ? geoDelete(best.id) : false;
+  const body = geoBodyNearest(x, y, tol);
+  return body ? geoDelete(body.id) : false;
 }
 
 function attachGeoInteraction() {
