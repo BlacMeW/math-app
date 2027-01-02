@@ -83,7 +83,7 @@
   }
 
   /* difficulty segmented control */
-  .difficulty { display: inline-flex; gap: 6px; margin-bottom: 18px;
+  .difficulty { display: inline-flex; flex-wrap: wrap; max-width: 100%; gap: 6px; margin-bottom: 18px;
     background: var(--card-2); border: 1px solid var(--border-soft);
     border-radius: 999px; padding: 4px; }
   .difficulty button {
@@ -418,6 +418,45 @@
   .calc canvas:focus-visible { box-shadow: 0 0 0 2px rgba(89, 179, 255, 0.55); }
   .calc-side .bubble-row { margin-top: 12px; }
 
+  /* Graphing / Geometry tabs inside the calculator card */
+  .geo-tabs {
+    display: inline-flex; gap: 4px; margin-bottom: 16px;
+    background: var(--card-2); border: 1px solid var(--border-soft);
+    border-radius: 999px; padding: 4px;
+  }
+  .geo-tab {
+    padding: 6px 18px; border-radius: 999px; border: none;
+    background: transparent; color: var(--muted); cursor: pointer; font-size: .85rem;
+  }
+  .geo-tab.active { background: var(--accent); color: #0b1220; font-weight: 700; }
+
+  .geo-toolbar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+  .geo-toolbar button {
+    border: 1px solid var(--border); background: var(--card-2); color: var(--text);
+    border-radius: 8px; padding: 5px 11px; font-size: .82rem; cursor: pointer; line-height: 1.2;
+  }
+  .geo-toolbar button:hover { border-color: var(--accent); color: var(--accent); }
+  .geo-toolbar button.active {
+    border-color: var(--accent); color: var(--accent); background: rgba(56,189,248,.15); font-weight: 600;
+  }
+  .geo-hint { font-size: .78rem; color: var(--muted); margin-bottom: 10px; min-height: 1.1rem; }
+  #geoCanvas { touch-action: none; }
+  #geoList {
+    margin-top: 10px; display: flex; flex-wrap: wrap; gap: 6px;
+    font-family: var(--mono); font-size: .8rem;
+  }
+  #geoList .geo-item {
+    border: 1px solid var(--border); background: var(--card-2); color: var(--text);
+    border-radius: 7px; padding: 3px 9px;
+  }
+  #geoList .geo-item.shape { color: var(--muted); }
+  #geoList .geo-del {
+    background: none; border: none; color: var(--muted);
+    font: inherit; cursor: pointer; padding: 0 0 0 6px; line-height: 1;
+  }
+  #geoList .geo-del:hover { color: var(--bad); }
+  #geoList .geo-empty { color: var(--muted); font-size: .8rem; }
+
   /* suggestion bubbles (topic-aware + quick prompts) */
   .bubble-row { margin-top: 10px; display: flex; flex-wrap: wrap; gap: 8px; }
   .bubble {
@@ -696,7 +735,12 @@
 
     <div class="calc" id="calc">
       <div class="card">
-        <div class="section-header">📈 Graphing calculator</div>
+        <div class="section-header">📐 Geometry &amp; graphing</div>
+        <div class="geo-tabs" id="geoTabs">
+          <button class="geo-tab active" id="tabGraph" type="button">Graphing</button>
+          <button class="geo-tab" id="tabGeo" type="button">Geometry</button>
+        </div>
+        <div id="paneGraph">
         <div class="calc-split">
           <div class="calc-side">
             <div class="calc-side-head">
@@ -724,6 +768,35 @@
           sin cos tan sec csc cot arcsin arccos arctan sqrt cbrt abs ln log exp floor ceil round sign ·
           drag to pan · scroll to zoom · double-click to reset
         </div>
+        </div><!-- /paneGraph -->
+        <div id="paneGeo" style="display:none">
+          <div class="geo-toolbar" id="geoToolbar">
+            <button data-geo-tool="move" type="button">Move</button>
+            <button data-geo-tool="point" type="button">Point</button>
+            <button data-geo-tool="segment" type="button">Segment</button>
+            <button data-geo-tool="line" type="button">Line</button>
+            <button data-geo-tool="circle" type="button">Circle</button>
+            <button data-geo-tool="delete" type="button">Delete</button>
+            <button id="geoUndoBtn" type="button">Undo</button>
+            <button id="geoRedoBtn" type="button">Redo</button>
+            <button id="geoGridBtn" type="button">Grid</button>
+            <button id="geoZoomInBtn" type="button" title="Zoom in">+</button>
+            <button id="geoZoomOutBtn" type="button" title="Zoom out">&#8722;</button>
+            <button id="geoResetBtn" type="button" title="Reset view">Reset</button>
+          </div>
+          <div class="geo-hint" id="geoHint"></div>
+          <div class="calc-split">
+            <div class="calc-graph-side">
+              <div class="canvas-wrap">
+                <canvas id="geoCanvas" tabindex="0"></canvas>
+              </div>
+            </div>
+          </div>
+          <div id="geoList"></div>
+          <div class="kbd-hint">Click a point or place a new one · drag a point to move it ·
+            drag empty space to pan · scroll to zoom
+          </div>
+        </div><!-- /paneGeo -->
       </div>
     </div>
 
@@ -4859,11 +4932,581 @@ function attachCalcInteraction() {
   canvas.addEventListener('dblclick', () => { calcResetView(); calcChanged(); });
 }
 
+// ---------------------------------------------------------------------------
+// Geometry tools.
+// ---------------------------------------------------------------------------
+// GEO CORE START
+// Everything between these markers is pure logic: no document, no canvas and no
+// localStorage, so scripts/test_geo.js can slice it out and run it in node.
+//
+// Data model. A point is {id, type:'point', label, x, y}. Every other figure
+// stores only the ids of the points it is built from ({id, type, p:[id1,id2]});
+// a circle's p is [center, pointOnRim]. Coordinates therefore live in exactly
+// one place, so moving a point moves every figure that uses it.
+
+let geoObjects = [];
+let geoNextNumericId = 1;
+let geoUndoStack = [];
+let geoRedoStack = [];
+let geoPending = null;          // first click of a segment/line/circle: {type, id}
+
+// Snapshot the current state onto the undo stack. Called before every mutation,
+// which is why one drag counts as one step and why undoing a deletion brings the
+// dependent figures back with it.
+function geoSnapshot() {
+  geoUndoStack.push(JSON.stringify(geoObjects));
+  geoRedoStack = [];
+}
+
+// A, B ... Z, then A1, B1 ... The first unused name is returned, so deleting a
+// point frees its label again; two points never share one.
+function geoNextLabel() {
+  const used = {};
+  geoObjects.forEach((o) => { if (o.type === 'point') used[o.label] = true; });
+  for (let round = 0; round < 1000; round++) {
+    const letters = round === 0 ? '' : String(round);
+    for (let i = 0; i < 26; i++) {
+      const name = String.fromCharCode(65 + i) + letters;
+      if (!used[name]) return name;
+    }
+  }
+  return 'P' + geoNextNumericId;
+}
+
+function geoFind(id) {
+  for (let i = 0; i < geoObjects.length; i++) if (geoObjects[i].id === id) return geoObjects[i];
+  return null;
+}
+
+// Closest existing point within tol (world units), or null.
+function geoNearest(x, y, tol) {
+  let best = null, bestD = tol;
+  geoObjects.forEach((o) => {
+    if (o.type !== 'point') return;
+    const d = Math.hypot(o.x - x, o.y - y);
+    if (d <= bestD) { best = o; bestD = d; }
+  });
+  return best;
+}
+
+// Resolve a click to a point id: an existing point inside tol wins over a new
+// one, which is what makes snapping work for every tool.
+function geoResolvePoint(tool, x, y, tol) {
+  const hit = geoNearest(x, y, tol);
+  if (hit) return hit.id;
+  geoObjects.push({ id: geoNextNumericId++, type: 'point', label: geoNextLabel(), x: x, y: y });
+  return geoObjects[geoObjects.length - 1].id;
+}
+
+// One click of the active tool. Point places a single dot; segment/line/circle
+// need two clicks, and clicking the same point twice makes no figure.
+// A click that snaps to an existing point changes nothing, so it takes no
+// snapshot: otherwise the next undo would restore an identical state and swallow
+// the user's real step. A snapshot is always taken *before* the change it undoes.
+function geoClick(tool, x, y, tol) {
+  tol = tol === undefined ? 0 : tol;
+  if (tool === 'point') {
+    const created = !geoNearest(x, y, tol);   // will a new point be added?
+    if (!created) return { id: geoNearest(x, y, tol).id, shape: null };
+    geoSnapshot();                            // before the point is pushed
+    const id = geoResolvePoint(tool, x, y, tol);
+    return { id: id, shape: null };
+  }
+  if (tool !== 'segment' && tool !== 'line' && tool !== 'circle') return null;
+  const hit = geoNearest(x, y, tol);
+  if (!geoPending) {
+    if (!hit) geoSnapshot();                  // the new point is the change
+    const id = geoResolvePoint(tool, x, y, tol);
+    geoPending = { type: tool, id: id };
+    return { id: id, shape: null };
+  }
+  const first = geoPending;
+  geoPending = null;
+  if (hit && hit.id === first.id) return null; // same point twice: no figure
+  // The figure is always a change, so snapshot unconditionally: one snapshot
+  // covers the possibly-new second point plus the figure itself.
+  geoSnapshot();
+  const id2 = geoResolvePoint(tool, x, y, tol);
+  const obj = { id: geoNextNumericId++, type: tool, p: [first.id, id2] };
+  geoObjects.push(obj);
+  return { id: obj.id, shape: obj };
+}
+
+function geoMove(id, x, y) {
+  const o = geoFind(id);
+  if (!o || o.type !== 'point') return false;
+  geoSnapshot();
+  o.x = x; o.y = y;
+  return true;
+}
+
+// Deleting a point also drops every figure built from it; the snapshot taken by
+// geoSnapshot means one undo restores all of them.
+function geoDelete(id) {
+  const o = geoFind(id);
+  if (!o) return false;
+  geoSnapshot();
+  if (o.type === 'point') {
+    geoObjects = geoObjects.filter((it) => it.id !== id && (it.p || []).indexOf(id) < 0);
+  } else {
+    geoObjects = geoObjects.filter((it) => it.id !== id);
+  }
+  if (geoPending && geoPending.id === id) geoPending = null;
+  return true;
+}
+
+function geoUndo() {
+  if (!geoUndoStack.length) return false;
+  geoRedoStack.push(JSON.stringify(geoObjects));
+  geoObjects = JSON.parse(geoUndoStack.pop());
+  geoPending = null;
+  return true;
+}
+
+function geoRedo() {
+  if (!geoRedoStack.length) return false;
+  geoUndoStack.push(JSON.stringify(geoObjects));
+  geoObjects = JSON.parse(geoRedoStack.pop());
+  geoPending = null;
+  return true;
+}
+
+// Length for a segment, radius for a circle, null where it does not apply
+// (an infinite line has no length, and a line through one point is undefined).
+function geoMeasure(obj) {
+  if (!obj) return null;
+  const a = geoFind((obj.p || [])[0]);
+  const b = geoFind((obj.p || [])[1]);
+  if (!a || !b) return null;
+  const d = Math.hypot(b.x - a.x, b.y - a.y);
+  if (obj.type === 'segment') return d;
+  if (obj.type === 'circle') return d;
+  return null;
+}
+
+// Drop figures that lost a point and points that are malformed. Used after
+// loading saved data so a damaged save degrades instead of breaking the canvas.
+function geoSanitize() {
+  const ids = {};
+  geoObjects = geoObjects.filter((o) => o && (o.type === 'point'
+    ? (typeof o.id === 'number' && isFinite(o.x) && isFinite(o.y))
+    : (o.type === 'segment' || o.type === 'line' || o.type === 'circle') && Array.isArray(o.p) && o.p.length === 2));
+  geoObjects.forEach((o) => { ids[o.id] = true; });
+  geoObjects = geoObjects.filter((o) => o.type === 'point' || (ids[o.p[0]] && ids[o.p[1]]));
+  return geoObjects;
+}
+
+function geoReset() {
+  geoObjects = [];
+  geoNextNumericId = 1;
+  geoUndoStack = [];
+  geoRedoStack = [];
+  geoPending = null;
+}
+// GEO CORE END
+
+// ---------------------------------------------------------------------------
+// Geometry surface. This half talks to the DOM: it owns the view, the canvas,
+// the pointer handling and the saved state. The core above stays free of any of
+// that so scripts/test_geo.js can run it standalone.
+// ---------------------------------------------------------------------------
+
+const GEO_STORAGE_KEY = 'geoObjects';
+const GEO_SLOP = 12;               // px: how far a pointer may travel and still count as a click
+
+// One scale for both axes: pixels-per-unit is identical on x and y, so a circle
+// can never come out as an ellipse.
+let geoView = { cx: 0, cy: 0, scale: 40 };
+let geoTool = 'move';
+let geoShowGrid = true;
+let geoDrag = null;
+
+const GEO_HINTS = {
+  move: 'ဆွဲရင် အမှတ်ရွှေ့တယ်၊ နေရာလွတ်ဆွဲရင် pan။ Scroll နဲ့ zoom။',
+  point: 'နှိပ်ရင် အမှတ်အသစ် ထပ်မံထည့်တယ်။',
+  segment: 'အမှတ် ၂ ခုနှိပ်ရင် အပိုင်းအစ ရေးတယ်။',
+  line: 'အမှတ် ၂ ခုနှိပ်ရင် မျဉ်းတန်းဆွဲတယ်။',
+  circle: 'ဗဟို၊ ပြီးရင် စက်ဝန်းပေါ်ကအမှတ် နှိပ်ရင် စက်ဝန်းဆွဲတယ်။',
+  delete: 'နှိပ်တဲ့ အမှတ်/ပုံကို ဖျက်တယ် (အမှတ်ဖျက်ရင် သုံးတဲ့ပုံတွေပါ)။'
+};
+
+function geoCanvas() { return $('geoCanvas'); }
+
+// World <-> screen. Both directions use the same `scale`, which is what keeps
+// the x and y units square.
+function geoSize() {
+  const c = geoCanvas();
+  return { w: (c && c.clientWidth) || 600, h: (c && c.clientHeight) || 480 };
+}
+function geoToPx(x, y) {
+  const s = geoSize();
+  return { x: s.w / 2 + (x - geoView.cx) * geoView.scale, y: s.h / 2 - (y - geoView.cy) * geoView.scale };
+}
+function geoToXY(px, py) {
+  const s = geoSize();
+  return { x: geoView.cx + (px - s.w / 2) / geoView.scale, y: geoView.cy - (py - s.h / 2) / geoView.scale };
+}
+function geoEventXY(canvas, e) {
+  const rect = canvas.getBoundingClientRect();
+  return { px: e.clientX - rect.left, py: e.clientY - rect.top };
+}
+
+function geoSetTool(tool) {
+  geoTool = tool;
+  geoPending = null;
+  document.querySelectorAll('#geoToolbar button[data-geo-tool]').forEach((b) => {
+    b.classList.toggle('active', b.getAttribute('data-geo-tool') === tool);
+  });
+  const hint = $('geoHint');
+  if (hint) hint.textContent = GEO_HINTS[tool] || '';
+}
+
+// After a mutation: redraw, refresh the list, persist.
+function geoChanged() {
+  geoDraw();
+  geoRenderList();
+  geoSave();
+}
+
+function geoDraw() {
+  const canvas = geoCanvas();
+  if (!canvas) return;
+  const dpr = window.devicePixelRatio || 1;
+  const cssW = canvas.clientWidth || 600;
+  const cssH = canvas.clientHeight || 480;
+  canvas.width = Math.round(cssW * dpr);
+  canvas.height = Math.round(cssH * dpr);
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, cssW, cssH);
+
+  const step = 1;                                   // world units between grid lines
+  const x0 = geoToXY(0, 0).x, x1 = geoToXY(cssW, 0).x;
+  const y0 = geoToXY(0, cssH).y, y1 = geoToXY(0, 0).y;
+
+  if (geoShowGrid) {
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.08)';
+    for (let gx = Math.ceil(x0 / step) * step; gx <= x1; gx += step) {
+      const p = geoToPx(gx, 0);
+      ctx.beginPath(); ctx.moveTo(p.x, 0); ctx.lineTo(p.x, cssH); ctx.stroke();
+    }
+    for (let gy = Math.ceil(y0 / step) * step; gy <= y1; gy += step) {
+      const p = geoToPx(0, gy);
+      ctx.beginPath(); ctx.moveTo(0, p.y); ctx.lineTo(cssW, p.y); ctx.stroke();
+    }
+  }
+
+  ctx.strokeStyle = '#111111';
+  ctx.lineWidth = 1.5;
+  if (y0 <= 0 && y1 >= 0) { const p = geoToPx(0, 0); ctx.beginPath(); ctx.moveTo(0, p.y); ctx.lineTo(cssW, p.y); ctx.stroke(); }
+  if (x0 <= 0 && x1 >= 0) { const p = geoToPx(0, 0); ctx.beginPath(); ctx.moveTo(p.x, 0); ctx.lineTo(p.x, cssH); ctx.stroke(); }
+
+  // Figures first so the dots sit on top of the lines that pass through them.
+  geoObjects.forEach((o) => {
+    if (o.type === 'point') return;
+    const a = geoFind(o.p[0]), b = geoFind(o.p[1]);
+    if (!a || !b) return;
+    const pa = geoToPx(a.x, a.y), pb = geoToPx(b.x, b.y);
+    ctx.strokeStyle = '#0b62d6';
+    ctx.lineWidth = 2;
+    if (o.type === 'circle') {
+      const r = geoMeasure(o);
+      if (r === null) return;
+      ctx.beginPath();
+      ctx.arc(pa.x, pa.y, r * geoView.scale, 0, Math.PI * 2);
+      ctx.stroke();
+    } else if (o.type === 'line') {
+      // An infinite line: clip it to the canvas rectangle by walking the
+      // parametric form until it leaves the view on both ends.
+      const dx = pb.x - pa.x, dy = pb.y - pa.y;
+      if (dx === 0 && dy === 0) return;
+      let t0 = -1e6, t1 = 1e6;
+      const clip = (p, d, lo, hi) => {
+        if (d === 0) return;
+        const ta = (lo - p) / d, tb = (hi - p) / d;
+        t0 = Math.max(t0, Math.min(ta, tb));
+        t1 = Math.min(t1, Math.max(ta, tb));
+      };
+      clip(pa.x, dx, 0, cssW); clip(pa.y, dy, 0, cssH);
+      if (t1 < t0) return;
+      ctx.beginPath();
+      ctx.moveTo(pa.x + dx * t0, pa.y + dy * t0);
+      ctx.lineTo(pa.x + dx * t1, pa.y + dy * t1);
+      ctx.stroke();
+    } else {
+      ctx.beginPath(); ctx.moveTo(pa.x, pa.y); ctx.lineTo(pb.x, pb.y); ctx.stroke();
+    }
+  });
+
+  geoObjects.forEach((o) => {
+    if (o.type !== 'point') return;
+    const p = geoToPx(o.x, o.y);
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, 5, 0, Math.PI * 2);
+    ctx.fillStyle = '#e53935';
+    ctx.fill();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.fillStyle = '#111111';
+    ctx.font = 'bold 13px sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText(o.label, p.x + 8, p.y - 8);
+  });
+
+  // Length / radius of the figure nearest the last click, drawn along the figure.
+  geoObjects.forEach((o) => {
+    if (o.type === 'point' || o.type === 'line') return;
+    const a = geoFind(o.p[0]), b = geoFind(o.p[1]);
+    if (!a || !b) return;
+    const v = geoMeasure(o);
+    if (v === null) return;
+    const pa = geoToPx(a.x, a.y), pb = geoToPx(b.x, b.y);
+    const mx = (pa.x + pb.x) / 2, my = (pa.y + pb.y) / 2;
+    const label = (o.type === 'circle' ? 'r = ' : '') + (Math.round(v * 100) / 100);
+    ctx.font = '12px sans-serif';
+    ctx.fillStyle = '#0b62d6';
+    ctx.textAlign = 'center';
+    ctx.fillText(label, mx, my - 6);
+  });
+}
+
+// "A (0, 0)", "AB = 4", "Circle A, r = 5". Rebuilt on every change so dragging
+// a point updates the numbers straight away.
+function geoRenderList() {
+  const box = $('geoList');
+  if (!box) return;
+  if (!geoObjects.length) {
+    box.innerHTML = '<span class="geo-empty">အမှတ် မရှိသေးပါ — Point tool ရွေးပြီး canvas ကို နှိပ်ပါ။</span>';
+    return;
+  }
+  const rows = geoObjects.map((o) => {
+    let text = '';
+    if (o.type === 'point') {
+      text = o.label +
+        ' (' + Math.round(o.x * 100) / 100 + ', ' + Math.round(o.y * 100) / 100 + ')';
+    } else {
+      const a = geoFind(o.p[0]), b = geoFind(o.p[1]);
+      if (!a || !b) return '';
+      const v = geoMeasure(o);
+      const vs = v === null ? '' : String(Math.round(v * 100) / 100);
+      if (o.type === 'circle') {
+        text = 'Circle ' + a.label + ', r = ' + vs;
+      } else {
+        const name = a.label + b.label;
+        // An infinite line has no length, so it is listed by name only.
+        text = (o.type === 'line' ? 'Line ' : '') + name + (v === null ? '' : ' = ' + vs);
+      }
+    }
+    return '<span class="geo-item' + (o.type === 'point' ? '' : ' shape') + '">' + text +
+      '<button type="button" class="geo-del" data-geo-id="' + o.id + '" aria-label="delete">×</button></span>';
+  });
+  box.innerHTML = rows.join('');
+}
+
+// ---- Persistence ----
+function geoSave() {
+  try { localStorage.setItem(GEO_STORAGE_KEY, JSON.stringify(geoObjects)); }
+  catch (e) { /* storage full or blocked: drawing still works */ }
+}
+
+function geoLoad() {
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(GEO_STORAGE_KEY) || 'null'); } catch (e) { saved = null; }
+  geoReset();
+  if (Array.isArray(saved)) {
+    saved.forEach((o) => {
+      if (o && typeof o.id === 'number') geoObjects.push(o);
+    });
+    // Anything left pointing at a missing point is dropped, and the id counter is
+    // pushed past the highest restored id so new ids never collide.
+    geoSanitize();
+    geoObjects.forEach((o) => { if (o.id >= geoNextNumericId) geoNextNumericId = o.id + 1; });
+  }
+}
+
+function geoResetView() {
+  geoView = { cx: 0, cy: 0, scale: 40 };
+  geoDraw();
+}
+
+// Zoom about a screen point so it stays put while the scale changes.
+function geoZoomAround(px, py, factor) {
+  const before = geoToXY(px, py);
+  geoView.scale = Math.max(2, Math.min(2000, geoView.scale * factor));
+  const after = geoToXY(px, py);
+  geoView.cx += before.x - after.x;
+  geoView.cy += before.y - after.y;
+  geoDraw();
+}
+
+function geoDeleteNearest(x, y, tol) {
+  // Prefer a point under the cursor, else any figure whose body comes close.
+  const hit = geoNearest(x, y, tol);
+  if (hit) return geoDelete(hit.id);
+  let best = null, bestD = tol;
+  geoObjects.forEach((o) => {
+    if (o.type === 'point') return;
+    const a = geoFind(o.p[0]), b = geoFind(o.p[1]);
+    if (!a || !b) return;
+    const dx = b.x - a.x, dy = b.y - a.y, len2 = dx * dx + dy * dy;
+    let t = len2 ? ((x - a.x) * dx + (y - a.y) * dy) / len2 : 0;
+    if (o.type === 'segment') t = Math.max(0, Math.min(1, t));
+    const d = o.type === 'circle'
+      ? Math.abs(Math.hypot(x - a.x, y - a.y) - Math.hypot(b.x - a.x, b.y - a.y))
+      : Math.hypot(a.x + t * dx - x, a.y + t * dy - y);
+    if (d <= bestD) { best = o; bestD = d; }
+  });
+  return best ? geoDelete(best.id) : false;
+}
+
+function attachGeoInteraction() {
+  const canvas = geoCanvas();
+  if (!canvas) return;
+
+  canvas.addEventListener('pointerdown', (e) => {
+    const { px, py } = geoEventXY(canvas, e);
+    canvas.setPointerCapture(e.pointerId);
+    geoDrag = {
+      startX: e.clientX, startY: e.clientY, px: px, py: py,
+      mode: null, id: null, view: Object.assign({}, geoView), moved: false
+    };
+    if (geoTool === 'move') {
+      const tol = GEO_SLOP / geoView.scale;
+      const w = geoToXY(px, py);
+      const hit = geoNearest(w.x, w.y, tol);
+      if (hit) { geoDrag.mode = 'point'; geoDrag.id = hit.id; }
+      else geoDrag.mode = 'pan';
+    }
+  });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (!geoDrag) return;
+    // Nothing counts as a drag until the pointer has travelled GEO_SLOP px, which
+    // is what keeps a click from doubling as a small move.
+    if (!geoDrag.moved) {
+      if (Math.hypot(e.clientX - geoDrag.startX, e.clientY - geoDrag.startY) < GEO_SLOP) return;
+      geoDrag.moved = true;
+      // One snapshot for the whole drag, so a drag is a single undo step no
+      // matter how many move events it produced.
+      if (geoDrag.mode === 'point') geoSnapshot();
+    }
+    if (geoDrag.mode === 'point') {
+      const { px, py } = geoEventXY(canvas, e);
+      const w = geoToXY(px, py);
+      const o = geoFind(geoDrag.id);
+      if (o) { o.x = w.x; o.y = w.y; geoDraw(); geoRenderList(); }
+    } else if (geoDrag.mode === 'pan') {
+      const { px, py } = geoEventXY(canvas, e);
+      geoView.cx = geoDrag.view.cx - (px - geoDrag.px) / geoView.scale;
+      geoView.cy = geoDrag.view.cy + (py - geoDrag.py) / geoView.scale;
+      geoDraw();
+    }
+  });
+
+  canvas.addEventListener('pointerup', (e) => {
+    if (!geoDrag) return;
+    const drag = geoDrag;
+    geoDrag = null;
+    if (canvas.releasePointerCapture && canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
+    if (drag.moved) { if (drag.mode === 'point') geoSave(); return; }   // drag finished
+    // A click: under the slop threshold, so treat it as one.
+    const { px, py } = geoEventXY(canvas, e);
+    const w = geoToXY(px, py);
+    const tol = GEO_SLOP / geoView.scale;
+    if (geoTool === 'move' || geoTool === 'delete') {
+      if (geoTool === 'delete') geoDeleteNearest(w.x, w.y, tol);
+      geoChanged();
+      return;
+    }
+    geoClick(geoTool, w.x, w.y, tol);
+    geoChanged();
+  });
+
+  canvas.addEventListener('pointercancel', () => {
+    if (geoDrag && geoDrag.moved && geoDrag.mode === 'point') geoChanged();
+    geoDrag = null;
+  });
+
+  canvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const { px, py } = geoEventXY(canvas, e);
+    geoZoomAround(px, py, e.deltaY > 0 ? 1 / 1.15 : 1.15);
+  }, { passive: false });
+
+  // The toolbar: tools plus undo/redo/grid/zoom/reset.
+  const bar = $('geoToolbar');
+  if (bar) {
+    bar.addEventListener('click', (e) => {
+      const btn = e.target.closest('button');
+      if (!btn) return;
+      const tool = btn.getAttribute('data-geo-tool');
+      if (tool) { geoSetTool(tool); return; }
+      switch (btn.id) {
+        case 'geoUndoBtn': geoUndo(); geoChanged(); break;
+        case 'geoRedoBtn': geoRedo(); geoChanged(); break;
+        case 'geoGridBtn': geoShowGrid = !geoShowGrid; btn.classList.toggle('active', geoShowGrid); geoDraw(); break;
+        case 'geoZoomInBtn': geoZoomAround(geoSize().w / 2, geoSize().h / 2, 1.25); break;
+        case 'geoZoomOutBtn': geoZoomAround(geoSize().w / 2, geoSize().h / 2, 1 / 1.25); break;
+        case 'geoResetBtn': geoResetView(); break;
+      }
+    });
+  }
+
+  // Clicking a list row removes that figure; it gives a way to delete a shape
+  // whose points are off screen.
+  const list = $('geoList');
+  if (list) {
+    list.addEventListener('click', (e) => {
+      const row = e.target.closest('[data-geo-id]');
+      if (!row) return;
+      geoDelete(Number(row.getAttribute('data-geo-id')));
+      geoChanged();
+    });
+  }
+
+  window.addEventListener('resize', () => { if (geoTabName === 'geo') geoDraw(); });
+}
+
+// ---- Tabs ----
+let geoTabName = 'graph';
+function geoSetTab(name) {
+  geoTabName = name;
+  const graph = name === 'graph';
+  const pg = $('paneGraph'), pe = $('paneGeo');
+  if (pg) pg.style.display = graph ? '' : 'none';
+  if (pe) pe.style.display = graph ? 'none' : '';
+  const tg = $('tabGraph'), te = $('tabGeo');
+  if (tg) tg.classList.toggle('active', graph);
+  if (te) te.classList.toggle('active', !graph);
+  // The geometry canvas has no size while its pane is hidden, so it can only be
+  // measured and drawn once the pane is visible.
+  if (!graph) { geoResetView(); geoRenderList(); geoDraw(); }
+  else drawCalcGraph();
+}
+
+function initGeometry() {
+  const tg = $('tabGraph'), te = $('tabGeo');
+  if (tg) tg.addEventListener('click', () => geoSetTab('graph'));
+  if (te) te.addEventListener('click', () => geoSetTab('geo'));
+  geoLoad();
+  geoSetTool('move');
+  const gridBtn = $('geoGridBtn');
+  if (gridBtn) gridBtn.classList.toggle('active', geoShowGrid);
+  attachGeoInteraction();
+  geoRenderList();
+}
+
 (function initCalculator() {
   calcRenderPresets();
   calcRenderKeyboard();
   calcResetView();
   attachCalcInteraction();
+  initGeometry();
 
   const addBtn = $('calcAddBtn');
   if (addBtn) addBtn.addEventListener('click', () => calcAddItem());

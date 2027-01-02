@@ -1,0 +1,168 @@
+// Slices the geometry core out of static/index.html (between the GEO CORE
+// markers) and checks it with plain node: no DOM, no canvas, no localStorage.
+const fs = require('fs');
+const path = require('path');
+
+const html = fs.readFileSync(path.join(__dirname, '..', 'static', 'index.html'), 'utf8');
+
+const a = html.indexOf('// GEO CORE START');
+const b = html.indexOf('// GEO CORE END');
+if (a < 0 || b < 0) throw new Error('GEO CORE markers not found');
+const body = html.slice(a, b);
+
+// The core must stay free of browser APIs; if a DOM call ever lands between the
+// markers this would throw, which is the point of the check.
+const factory = new Function(body + `
+return {
+  geoObjects: function () { return geoObjects; },
+  setObjects: function (arr) { geoObjects = arr; },
+  geoClick: geoClick, geoMove: geoMove, geoDelete: geoDelete,
+  geoUndo: geoUndo, geoRedo: geoRedo, geoMeasure: geoMeasure,
+  geoNextLabel: geoNextLabel, geoReset: geoReset,
+  undoDepth: function () { return geoUndoStack.length; },
+  redoDepth: function () { return geoRedoStack.length; }
+};
+`);
+
+const M = factory();
+let failures = 0;
+function ok(label, cond, extra) {
+  if (cond) console.log('  PASS  ' + label);
+  else { failures++; console.log('  FAIL  ' + label + (extra ? '  -> ' + extra : '')); }
+}
+function near(x, y) { return Math.abs(x - y) < 1e-9; }
+function find(label) {
+  return M.geoObjects().filter((o) => o.type === 'point' && o.label === label)[0];
+}
+function shapes(type) {
+  return M.geoObjects().filter((o) => o.type === type);
+}
+
+console.log('--- segment from (0,0) to (4,0) measures 4 ---');
+M.geoReset();
+let r = M.geoClick('point', 0, 0, 0.3);
+ok('first point is A', find('A') && find('A').x === 0 && find('A').y === 0, JSON.stringify(M.geoObjects()));
+M.geoClick('point', 4, 0, 0.3);
+ok('second point is B', !!find('B'), JSON.stringify(M.geoObjects().map((o) => o.label)));
+M.geoClick('segment', 0, 0, 0.3);
+r = M.geoClick('segment', 4, 0, 0.3);
+ok('one segment created', shapes('segment').length === 1, JSON.stringify(M.geoObjects()));
+const seg = shapes('segment')[0];
+ok('segment stores ids only, no coordinates', Object.keys(seg).sort().join(',') === 'id,p,type', JSON.stringify(seg));
+ok('segment AB = 4', near(M.geoMeasure(seg), 4), String(M.geoMeasure(seg)));
+
+console.log('--- moving B to (6,0) changes the length to 6 ---');
+M.geoMove(find('B').id, 6, 0);
+ok('segment AB = 6 after move', near(M.geoMeasure(seg), 6), String(M.geoMeasure(seg)));
+ok('B is at (6,0)', find('B').x === 6 && find('B').y === 0, JSON.stringify(find('B')));
+M.geoUndo();
+ok('undo restores length 4', near(M.geoMeasure(seg), 4), String(M.geoMeasure(seg)));
+M.geoRedo();
+ok('redo returns length 6', near(M.geoMeasure(seg), 6), String(M.geoMeasure(seg)));
+
+console.log('--- clicking near A snaps to A instead of adding a point ---');
+const before = M.geoObjects().length;
+M.geoClick('point', 0.1, 0, 0.3);
+ok('no new point added (snapped to A)', M.geoObjects().length === before, JSON.stringify(M.geoObjects().map((o) => o.label)));
+
+console.log('--- clicking the same point twice makes no figure ---');
+M.geoReset();
+M.geoClick('segment', 1, 1, 0.2);
+r = M.geoClick('segment', 1, 1, 0.2);
+ok('second click on same point creates nothing', shapes('segment').length === 0, JSON.stringify(M.geoObjects()));
+
+console.log('--- circle with centre (0,0) and rim (3,4) has radius 5 ---');
+M.geoReset();
+M.geoClick('circle', 0, 0, 0.3);
+M.geoClick('circle', 3, 4, 0.3);
+const cir = shapes('circle')[0];
+ok('one circle created', shapes('circle').length === 1, JSON.stringify(M.geoObjects()));
+ok('circle p is [centre, rim]', !!cir && cir.p[0] === find('A').id && cir.p[1] === find('B').id, JSON.stringify(cir));
+ok('radius = 5', near(M.geoMeasure(cir), 5), String(M.geoMeasure(cir)));
+
+console.log('--- deleting A removes the segment; one undo brings both back ---');
+M.geoReset();
+M.geoClick('point', 0, 0, 0.3);            // A
+M.geoClick('point', 4, 0, 0.3);            // B
+M.geoClick('segment', 0, 0, 0.3);
+M.geoClick('segment', 4, 0, 0.3);          // AB
+const segId = shapes('segment')[0].id;
+M.geoDelete(find('A').id);
+ok('A gone', !find('A'), JSON.stringify(M.geoObjects().map((o) => o.label)));
+ok('segment AB gone with A', !M.geoObjects().some((o) => o.id === segId), JSON.stringify(M.geoObjects()));
+M.geoUndo();
+ok('undo restores point A', !!find('A'), JSON.stringify(M.geoObjects().map((o) => o.label)));
+ok('undo restores segment AB', !!M.geoObjects().some((o) => o.id === segId), JSON.stringify(M.geoObjects()));
+ok('restored segment still measures 4', near(M.geoMeasure(M.geoObjects().filter((o) => o.id === segId)[0]), 4),
+  String(M.geoMeasure(M.geoObjects().filter((o) => o.id === segId)[0])));
+
+console.log('--- labels: A..Z then A1, never repeated ---');
+M.geoReset();
+for (let i = 0; i < 27; i++) M.geoClick('point', i, 0, 0);
+const labels = M.geoObjects().map((o) => o.label);
+ok('27 points get 27 distinct labels', new Set(labels).size === 27, JSON.stringify(labels));
+ok('27th label is A1', labels[26] === 'A1', JSON.stringify(labels));
+
+console.log('--- line has no length ---');
+M.geoReset();
+M.geoClick('line', 0, 0, 0.3);
+M.geoClick('line', 2, 2, 0.3);
+ok('one line created', shapes('line').length === 1, JSON.stringify(M.geoObjects()));
+ok('geoMeasure(line) is null', M.geoMeasure(shapes('line')[0]) === null, String(M.geoMeasure(shapes('line')[0])));
+
+console.log('--- a click that changes nothing must not consume an undo step ---');
+M.geoReset();
+M.geoClick('point', 0, 0, 0.3);                 // A: one real step
+ok('undo depth is 1 after placing A', M.undoDepth() === 1, String(M.undoDepth()));
+M.geoClick('point', 0.1, 0, 0.3);               // snaps to A: changes nothing
+ok('snapping click adds no undo step', M.undoDepth() === 1, String(M.undoDepth()));
+M.geoUndo();                                    // must remove A, not a phantom no-op
+ok('undo removes A rather than a no-op', !find('A'), JSON.stringify(M.geoObjects().map((o) => o.label)));
+
+console.log('--- a real step survives a no-op click: redo stack is kept ---');
+M.geoReset();
+M.geoClick('point', 0, 0, 0.3);                 // A
+M.geoClick('point', 5, 0, 0.3);                 // B
+ok('undo depth is 2', M.undoDepth() === 2, String(M.undoDepth()));
+M.geoUndo();                                    // B removed
+ok('redo available after undo', M.redoDepth() === 1, String(M.redoDepth()));
+M.geoClick('point', 0.1, 0, 0.3);               // snaps to A: must not clear redo
+ok('no-op click keeps the redo stack', M.redoDepth() === 1, String(M.redoDepth()));
+M.geoRedo();
+ok('redo still restores B', !!find('B'), JSON.stringify(M.geoObjects().map((o) => o.label)));
+
+console.log('--- clicking the same point twice leaves the stacks alone ---');
+M.geoReset();
+M.geoClick('point', 0, 0, 0.3);                 // A
+const depthBefore = M.undoDepth();
+M.geoClick('segment', 0, 0, 0.3);               // first click snaps to A
+M.geoClick('segment', 0, 0, 0.3);               // same point again: no figure
+ok('same-point click adds no undo step', M.undoDepth() === depthBefore, String(M.undoDepth()));
+M.geoUndo();
+ok('undo still removes A, not a phantom', !find('A'), JSON.stringify(M.geoObjects().map((o) => o.label)));
+
+console.log('--- first click of a figure on a new point is undone as one step ---');
+M.geoReset();
+M.geoClick('segment', 1, 1, 0.3);               // creates A, starts the figure
+M.geoClick('segment', 4, 1, 0.3);               // creates B and the segment
+ok('two clicks give two undo steps', M.undoDepth() === 2, String(M.undoDepth()));
+M.geoUndo();
+ok('undo removes the segment', shapes('segment').length === 0, JSON.stringify(M.geoObjects()));
+M.geoUndo();
+ok('undo removes both points', M.geoObjects().length === 0, JSON.stringify(M.geoObjects()));
+
+console.log('--- a figure between two existing points is undoable ---');
+M.geoReset();
+M.geoClick('point', 0, 0, 0.3);                 // A
+M.geoClick('point', 4, 0, 0.3);                 // B
+const depthBefore2 = M.undoDepth();
+M.geoClick('segment', 0, 0, 0.3);               // first click snaps to A
+M.geoClick('segment', 4, 0, 0.3);               // second click snaps to B: figure created
+ok('figure between existing points adds exactly one undo step', M.undoDepth() === depthBefore2 + 1, String(M.undoDepth()));
+ok('segment AB = 4 exists', shapes('segment').length === 1 && Math.round(M.geoMeasure(shapes('segment')[0]) * 100) / 100 === 4, JSON.stringify(M.geoObjects()));
+M.geoUndo();
+ok('undo removes the segment', shapes('segment').length === 0, JSON.stringify(M.geoObjects()));
+ok('undo keeps both points', JSON.stringify(M.geoObjects().map((o) => o.label)) === '["A","B"]', JSON.stringify(M.geoObjects()));
+
+console.log(failures ? '\n' + failures + ' FAILURE(S)' : '\nAll geometry core tests passed.');
+process.exit(failures ? 1 : 0);
