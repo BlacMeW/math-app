@@ -781,6 +781,7 @@
             <button data-geo-tool="perp" type="button">Perpendicular</button>
             <button data-geo-tool="parallel" type="button">Parallel</button>
             <button data-geo-tool="distance" type="button">Distance</button>
+            <button data-geo-tool="intersect" type="button">Intersect</button>
             <button data-geo-tool="angle" type="button">Angle</button>
             <button data-geo-tool="delete" type="button">Delete</button>
             <button id="geoUndoBtn" type="button">Undo</button>
@@ -4967,11 +4968,98 @@ function geoSnapshot() {
 // Types whose p holds only point ids: [id, id] or [id, id, id].
 const GEO_POINT_TYPE = { segment: true, line: true, circle: true, midpoint: true, distance: true, angle: true };
 // How many point ids each figure type expects (polygon varies, checked separately).
-const GEO_PLEN = { segment: 2, line: 2, circle: 2, midpoint: 2, distance: 2, angle: 3, perp: 2, parallel: 2, polygon: 3 };
+const GEO_PLEN = { segment: 2, line: 2, circle: 2, midpoint: 2, distance: 2, angle: 3, perp: 2, parallel: 2, polygon: 3, intersect: 2 };
 // Types whose second id is a line figure rather than a point.
 const GEO_LINE_REF = { perp: true, parallel: true };
 // Which types count as lines when a tool needs a line to build on.
 function geoIsLine(o) { return !!o && (o.type === 'line' || o.type === 'segment'); }
+
+// Figures that stand for a single location but store no coordinates of their
+// own: a midpoint is the average of its parents, an intersect the crossing of
+// two of them. Both are derived, so geoPointXY computes them on demand and
+// they follow their parents without any bookkeeping.
+function geoIsPointLike(o) {
+  return !!o && (o.type === 'point' || o.type === 'midpoint' || o.type === 'intersect');
+}
+
+// A short, unambiguous name for any figure, used wherever a figure has to be
+// referred to by name — the measure list and the name of an intersect's parents.
+// A perpendicular and a parallel are not named by the points of the line they
+// were built against: the line's own name plus the perpendicular's own label is
+// what the figure already looks like on the canvas, and spelling out the base
+// points as well repeats letters ("FGFG") when the perpendicular passes through
+// one of them. Older saves have no label on these, so one of them is named by
+// its base line alone rather than by a name that begins with a stray separator.
+function geoFigureName(o) {
+  if (!o) return '?';
+  if (geoIsPointLike(o)) return o.label || '?';
+  if (o.type === 'perp' || o.type === 'parallel') {
+    const line = geoFind((o.p || [])[1]);
+    const base = line && line.p ? (geoFind(line.p[0]) || {}).label + (geoFind(line.p[1]) || {}).label : '?';
+    // A save from before these had labels has none, and naming it " ⊥ FG" would
+    // lead with a stray separator, so the base line stands in for it on its own.
+    if (!o.label) return base;
+    return o.label + (o.type === 'perp' ? ' ⊥ ' : ' ∥ ') + base;
+  }
+  if (o.p && o.p.length) {
+    const a = geoFind(o.p[0]), b = geoFind(o.p[1]);
+    if (a && b) return (a.label || '?') + (b.label || '?');
+  }
+  return '?';
+}
+
+// The infinite line a figure spans, as {a, b}: its two defining points for a
+// segment or line, or a point plus a direction for a perpendicular/parallel,
+// which are drawn as infinite lines too. null when the figure is not line
+// shaped or its defining points coincide.
+function geoLineXY(o) {
+  if (!o) return null;
+  if (o.type === 'line' || o.type === 'segment') {
+    const a = geoPointXY(geoFind((o.p || [])[0])), b = geoPointXY(geoFind((o.p || [])[1]));
+    if (!a || !b) return null;
+    if (a.x === b.x && a.y === b.y) return null;      // two identical points: no direction
+    return { a: a, b: b };
+  }
+  if (o.type === 'perp' || o.type === 'parallel') {
+    const c = geoPointXY(geoFind((o.p || [])[0])), line = geoFind((o.p || [])[1]);
+    if (!c || !line) return null;
+    const a = geoPointXY((line.p || [])[0]), b = geoPointXY((line.p || [])[1]);
+    if (!a || !b) return null;
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const ex = o.type === 'perp' ? -dy : dx, ey = o.type === 'perp' ? dx : dy;
+    if (ex === 0 && ey === 0) return null;
+    return { a: c, b: { x: c.x + ex, y: c.y + ey } };
+  }
+  return null;
+}
+
+// The same as {a, b} but bounded: the endpoints of a figure that really stops
+// at them. Only a segment (or a mark standing in one) qualifies, which is what
+// keeps an infinite line from being treated as a short piece of itself.
+function geoSegmentXY(o) {
+  if (!o || o.type !== 'segment') return null;
+  const a = geoPointXY(geoFind((o.p || [])[0])), b = geoPointXY(geoFind((o.p || [])[1]));
+  if (!a || !b) return null;
+  if (a.x === b.x && a.y === b.y) return null;
+  return { a: a, b: b };
+}
+
+// Where two figures cross, or null. Each side is resolved to whichever form it
+// has: an infinite line through geoLineXY, a bounded piece through geoSegmentXY.
+// Two lines that are parallel or lie on top of each other give a zero
+// determinant and therefore nothing; two segments that would only meet if they
+// were extended fail the 0..1 range test and also give nothing.
+function geoIntersectXY(A, B) {
+  const la = geoLineXY(A), lb = geoLineXY(B);
+  if (!la || !lb) return null;
+  const det = (la.b.x - la.a.x) * (lb.b.y - lb.a.y) - (la.b.y - la.a.y) * (lb.b.x - lb.a.x);
+  if (Math.abs(det) < 1e-12) return null;             // parallel or coincident
+  const t = ((lb.a.x - la.a.x) * (lb.b.y - lb.a.y) - (lb.a.y - la.a.y) * (lb.b.x - lb.a.x)) / det;
+  const u = ((lb.a.x - la.a.x) * (la.b.y - la.a.y) - (lb.a.y - la.a.y) * (la.b.x - la.a.x)) / det;
+  if (geoSegmentXY(A) && (t < 0 || t > 1)) return null;   // the crossing is off the segment
+  if (geoSegmentXY(B) && (u < 0 || u > 1)) return null;
+  return { x: la.a.x + t * (la.b.x - la.a.x), y: la.a.y + t * (la.b.y - la.a.y) };
+}
 
 // A point's own coords; a midpoint's are the average of its two parents. Everything
 // that needs coordinates goes through here, so figures attached to a midpoint
@@ -4987,6 +5075,10 @@ function geoPointXY(o) {
     if (!ca || !cb) return null;
     return { x: (ca.x + cb.x) / 2, y: (ca.y + cb.y) / 2 };
   }
+  // An intersect stores only the ids of the two figures it sits on, so its
+  // coordinates are the crossing recomputed every time: move a parent and the
+  // mark is already in the new place, with nothing to update.
+  if (o.type === 'intersect') return geoIntersectXY(geoFind((o.p || [])[0]), geoFind((o.p || [])[1]));
   return null;
 }
 
@@ -4995,7 +5087,7 @@ function geoPointXY(o) {
 // too, from the same pool, so no two marks can be confused.
 function geoNextLabel() {
   const used = {};
-  geoObjects.forEach((o) => { if (o.type === 'point' || o.type === 'midpoint') used[o.label] = true; });
+  geoObjects.forEach((o) => { if (o.label) used[o.label] = true; });
   for (let round = 0; round < 1000; round++) {
     const letters = round === 0 ? '' : String(round);
     for (let i = 0; i < 26; i++) {
@@ -5052,7 +5144,7 @@ function geoBodyNearest(x, y, tol) {
           if (d === null || e < d) d = e;
         });
       }
-    } else if (o.type === 'midpoint') {
+    } else if (o.type === 'midpoint' || o.type === 'intersect') {
       const c = geoPointXY(o);
       if (c) d = Math.hypot(c.x - x, c.y - y);
     } else if (o.type === 'distance') {
@@ -5076,11 +5168,14 @@ function geoBodyNearest(x, y, tol) {
   return best;
 }
 
-// Closest existing point (or midpoint) within tol (world units), or null.
+// Closest mark (point, midpoint or intersect) within tol (world units), or
+// null. Derived marks are included so a click can land on one, which is how the
+// Delete tool reaches them and how another figure can be built on them; the
+// drag path still checks the type, so a derived mark is never moved by hand.
 function geoNearest(x, y, tol) {
   let best = null, bestD = tol;
   geoObjects.forEach((o) => {
-    if (o.type !== 'point' && o.type !== 'midpoint') return;
+    if (!geoIsPointLike(o)) return;
     const c = geoPointXY(o);
     if (!c) return;
     const d = Math.hypot(c.x - x, c.y - y);
@@ -5101,6 +5196,37 @@ function geoLineNearest(x, y, tol) {
     let t = len2 ? ((x - a.x) * dx + (y - a.y) * dy) / len2 : 0;
     if (o.type === 'segment') t = Math.max(0, Math.min(1, t));
     const d = Math.hypot(a.x + t * dx - x, a.y + t * dy - y);
+    if (d <= bestD) { best = o; bestD = d; }
+  });
+  return best;
+}
+
+// The figures the intersect tool can cross: segments and lines, plus the
+// perpendicular and parallel lines they produce. Those last two are drawn as
+// infinite lines, so the crossing a user sees can sit anywhere along them, far
+// from any stored point — the click has to land on the line itself, which is
+// why this exists instead of reusing geoLineNearest (whose result the
+// perpendicular tool feeds straight into geoSanitize, and which must therefore
+// keep matching only real segment/line figures).
+// A segment is measured to its endpoints; the infinite ones are not clamped.
+function geoHitLine(x, y, tol, excluded) {
+  let best = null, bestD = tol;
+  geoObjects.forEach((o) => {
+    if (excluded && excluded[o.id]) return;
+    if (!geoIsLine(o) && o.type !== 'perp' && o.type !== 'parallel') return;
+    const l = geoLineXY(o);
+    if (!l) return;
+    const dx = l.b.x - l.a.x, dy = l.b.y - l.a.y, len2 = dx * dx + dy * dy;
+    let t = len2 ? ((x - l.a.x) * dx + (y - l.a.y) * dy) / len2 : 0;
+    if (o.type === 'segment') {
+      // An infinite line is matched by perpendicular distance alone. A segment
+      // has to be matched that way too: measuring to its endpoints would let a
+      // click within tol of one endpoint count as a hit on the segment even when
+      // the click sits a long way off its body, which is how two figures that
+      // never meet end up forming a pair.
+      if (t < 0 || t > 1) return;
+    }
+    const d = Math.hypot(l.a.x + t * dx - x, l.a.y + t * dy - y);
     if (d <= bestD) { best = o; bestD = d; }
   });
   return best;
@@ -5166,7 +5292,37 @@ function geoClick(tool, x, y, tol) {
     if (pend.id === undefined || pend.line === undefined) return { id: pend.id || pend.line, shape: null };
     geoPending = null;
     geoSnapshot();
-    const obj = { id: geoNextNumericId++, type: tool, p: [pend.id, pend.line] };
+    const obj = { id: geoNextNumericId++, type: tool, label: geoNextLabel(), p: [pend.id, pend.line] };
+    geoObjects.push(obj);
+    return { id: obj.id, shape: obj };
+  }
+  if (tool === 'intersect') {
+    // Two figures, clicked one after the other; order does not matter. A click
+    // that lands on nothing is ignored rather than turning into a new point: an
+    // intersect needs two lines, and inventing a point would silently build a
+    // figure the user did not ask for. Nothing is snapshotted until the crossing
+    // is known to exist, so a pair that turns out to be parallel leaves the
+    // undo stack untouched instead of swallowing a later real step.
+    const pend = geoPending && geoPending.type === 'intersect' ? geoPending : { type: 'intersect' };
+    // The already-chosen figure is excluded, so the second click can only name a
+    // different one: geoHitLine returns the closest match, and a line the user
+    // meant to cross may sit a hair further away than the one already picked,
+    // which would otherwise leave the pair stuck on a single figure.
+    const excluded = {};
+    if (pend.a !== undefined) excluded[pend.a] = true;
+    const hit = geoHitLine(x, y, tol, excluded);
+    if (pend.a !== undefined) {
+      if (hit) pend.b = hit.id;
+    } else if (hit) {
+      pend.a = hit.id;
+    }
+    if (pend.a === undefined || pend.b === undefined) { geoPending = pend; return null; }
+    const A = geoFind(pend.a), B = geoFind(pend.b);
+    geoPending = null;
+    if (!A || !B) return null;
+    if (!geoIntersectXY(A, B)) return null;    // parallel, or the segments miss each other
+    geoSnapshot();
+    const obj = { id: geoNextNumericId++, type: 'intersect', label: geoNextLabel(), p: [pend.a, pend.b] };
     geoObjects.push(obj);
     return { id: obj.id, shape: obj };
   }
@@ -5328,6 +5484,12 @@ function geoSanitize() {
       if (o.type !== 'polygon' && ps.length !== GEO_PLEN[o.type]) return false;
       if (o.type === 'polygon') return ps.length >= 3 && ps.every((p) => ids[p]);
       if (GEO_LINE_REF[o.type]) return ids[ps[0]] && geoIsLine(geoFind(ps[1]));
+      // An intersect lives or dies with its crossing: if the two figures it was
+      // built from are both still here but no longer meet — one was moved, or a
+      // saved segment now misses the other — the mark has no position and would
+      // draw at NaN, so it goes.
+      if (o.type === 'intersect') return !!(ids[ps[0]] && ids[ps[1]]
+        && geoIntersectXY(geoFind(ps[0]), geoFind(ps[1])));
       return ps.every((p) => ids[p]);
     });
     if (kept.length === geoObjects.length) { geoObjects = kept; break; }
@@ -5372,6 +5534,7 @@ const GEO_HINTS = {
   perp: 'အမှတ်တစ်ခုနဲ့ မျဉ်းတစ်ကြောင်းနှိပ်ရင် ထောင့်မှန်မျဉ်းဆွဲတယ်။',
   parallel: 'အမှတ်တစ်ခုနဲ့ မျဉ်းတစ်ကြောင်းနှိပ်ရင် အပြိုင်မျဉ်းဆွဲတယ်။',
   distance: 'အမှတ် ၂ ခုနှိပ်ရင် အကွာအဝေးပြတယ်။',
+  intersect: 'မျဉ်း/အပိုင်းအစ ၂ ကြောင်းကို တစ်ခုပြီးတစ်ခု နှိပ်ရင် ဖြတ်မှတ် ထုတ်တယ် (ရွှေ့လို့မရ)။',
   angle: 'အမှတ် ၃ ခုနှိပ်ပါ (အလယ်က ထောင့်စွန်း) — ဒီဂရီ ၀-၁၈၄ ထွက်တယ်။',
   delete: 'နှိပ်တဲ့ အမှတ်/ပုံကို ဖျက်တယ် (အမှတ်ဖျက်ရင် သုံးတဲ့ပုံတွေပါ)။'
 };
@@ -5529,6 +5692,29 @@ function geoDraw() {
       return;
     }
 
+    if (o.type === 'intersect') {
+      // A crossing, not a point the user placed: a filled violet dot with a
+      // white rim, so it reads differently from a red point and from the hollow
+      // square of a midpoint. Its position is the crossing itself, recomputed
+      // from the two figures, which is why it is already in the right place when
+      // a parent moves.
+      const c = geoPointXY(o);
+      if (!c) return;
+      const p = geoToPx(c.x, c.y);
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 4.5, 0, Math.PI * 2);
+      ctx.fillStyle = '#7b1fa2';
+      ctx.fill();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.fillStyle = '#111111';
+      ctx.font = 'bold 13px sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText(o.label, p.x + 8, p.y - 8);
+      return;
+    }
+
     if (o.type === 'angle') {
       const a = geoPointXY(geoFind(o.p[0]));
       const v = geoPointXY(geoFind(o.p[1]));
@@ -5590,7 +5776,8 @@ function geoDraw() {
   // Length / radius of the figure nearest the last click, drawn along the figure.
   geoObjects.forEach((o) => {
     if (o.type === 'point' || o.type === 'line' || o.type === 'polygon'
-      || o.type === 'angle' || o.type === 'perp' || o.type === 'parallel') return;
+      || o.type === 'angle' || o.type === 'perp' || o.type === 'parallel'
+      || o.type === 'intersect') return;
     const a = geoPointXY(geoFind(o.p[0])), b = geoPointXY(geoFind(o.p[1]));
     if (!a || !b) return;
     const v = geoMeasure(o);
@@ -5642,9 +5829,20 @@ function geoRenderList() {
     } else if (o.type === 'polygon') {
       text = 'Polygon Area = ' + (Math.round(geoMeasure(o) * 100) / 100);
     } else if (o.type === 'perp' || o.type === 'parallel') {
-      const pt = geoFind(o.p[0]), line = geoFind(o.p[1]);
-      if (!pt || !line) return '';
-      text = (o.type === 'perp' ? 'Perp ' : 'Parallel ') + pt.label + (o.type === 'perp' ? ' ⊥ ' : ' ∥ ') + geoFind(line.p[0]).label + geoFind(line.p[1]).label;
+      if (!geoFind((o.p || [])[0])) return '';
+      // geoFigureName already begins with this figure's own label, so repeating
+      // it here read as "I Perp I ⊥ FG".
+      text = (o.type === 'perp' ? 'Perp ' : 'Parallel ') + geoFigureName(o);
+    } else if (o.type === 'intersect') {
+      // The crossing is the useful part, so it is shown by coordinates, with the
+      // two figures it came from named in full: a perpendicular or a parallel is
+      // named by its own label, not by flattening it to the points of the line it
+      // was built against, which repeats letters whenever it passes through one.
+      const c = geoPointXY(o);
+      if (!c) return '';
+      text = 'Int ' + geoFigureName(geoFind(o.p[0])) + ' ∩ ' + geoFigureName(geoFind(o.p[1]))
+        + ' = (' + Math.round(c.x * 100) / 100
+        + ', ' + Math.round(c.y * 100) / 100 + ')';
     } else {
       const a = geoFind(o.p[0]), b = geoFind(o.p[1]);
       if (!a || !b) return '';

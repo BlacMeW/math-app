@@ -20,6 +20,8 @@ return {
   geoBodyNearest: geoBodyNearest, geoSanitize: geoSanitize,
   geoUndo: geoUndo, geoRedo: geoRedo, geoMeasure: geoMeasure,
   geoNextLabel: geoNextLabel, geoReset: geoReset,
+  geoPointXY: geoPointXY, geoIntersectXY: geoIntersectXY,
+  geoFigureName: geoFigureName, geoFind: geoFind,
   undoDepth: function () { return geoUndoStack.length; },
   redoDepth: function () { return geoRedoStack.length; }
 };
@@ -342,6 +344,256 @@ const m3 = shapes('midpoint')[0];
 const pointLabels = M.geoObjects().filter((o) => o.type === 'point').map((o) => o.label);
 ok('midpoint has a label', !!m3 && !!m3.label, JSON.stringify(m3));
 ok('midpoint label is not a point label', pointLabels.indexOf(m3.label) < 0, JSON.stringify(pointLabels) + ' vs ' + (m3 && m3.label));
+
+console.log('--- intersect: two crossing lines give a mark at the crossing ---');
+M.geoReset();
+M.geoClick('line', -4, -4, 0.3);              // y = x, spanning well past the crossing
+M.geoClick('line', 4, 4, 0.3);
+M.geoClick('line', -4, 4, 0.3);               // y = -x
+M.geoClick('line', 4, -4, 0.3);
+let ir = M.geoClick('intersect', 2, 2, 0.3);
+ok('first click makes no mark yet', shapes('intersect').length === 0, JSON.stringify(M.geoObjects().map((o) => o.type)));
+ir = M.geoClick('intersect', 2, -2, 0.3);
+ok('second click makes the intersect', shapes('intersect').length === 1, JSON.stringify(M.geoObjects().map((o) => o.type)));
+const ix1 = shapes('intersect')[0];
+ok('intersect stores ids only, no coordinates',
+  Object.keys(ix1).sort().join(',') === 'id,label,p,type', JSON.stringify(ix1));
+const ic1 = M.geoPointXY(ix1);
+ok('crossing is at (0,0)', !!ic1 && near(ic1.x, 0) && near(ic1.y, 0), JSON.stringify(ic1));
+
+console.log('--- intersect: crossing of two segments ---');
+M.geoReset();
+M.geoClick('segment', -4, 0, 0.3);
+M.geoClick('segment', 4, 0, 0.3);             // y = 0, from (-4,0) to (4,0)
+M.geoClick('segment', 1, -3, 0.3);
+M.geoClick('segment', 1, 3, 0.3);             // x = 1, from (1,-3) to (1,3)
+// Each click names one figure, and has to land on a body the click resolver
+// reaches: a click on the crossing itself would be one place for two figures,
+// so the two are clicked away from it.
+M.geoClick('intersect', -2, 0, 0.3);          // on y = 0, left of the crossing
+M.geoClick('intersect', 1, -2, 0.3);          // on x = 1, below the crossing
+ok('segment intersect made', shapes('intersect').length === 1, JSON.stringify(M.geoObjects().map((o) => o.type)));
+const ic2 = M.geoPointXY(shapes('intersect')[0]);
+ok('segment crossing is at (1,0)', !!ic2 && near(ic2.x, 1) && near(ic2.y, 0), JSON.stringify(ic2));
+
+console.log('--- intersect: perpendicular and parallel parents work ---');
+// A perpendicular and a parallel are drawn as infinite lines, so the crossing a
+// user sees can sit anywhere along them, far from either defining point: the
+// click has to land on the body, not on a point. Both lines are created before
+// anything that could otherwise match the click first.
+M.geoReset();
+// geoLineNearest measures a line to its two stored points, so a click meant as
+// the perpendicular's point has to land clear of the base line, while the
+// perpendicular itself is an infinite line and is clicked on its body.
+M.geoClick('line', -3, 0, 0.3);               // y = 0
+M.geoClick('line', 3, 0, 0.3);
+M.geoClick('perp', 1, 2, 0.3);                // the perpendicular's point, clear of y = 0
+M.geoClick('perp', 1, 0, 0.3);                // and its line: the vertical x = 1
+M.geoClick('intersect', 1, 1, 0.3);           // on the perpendicular, above y = 0
+M.geoClick('intersect', 0, 0, 0.3);           // on y = 0
+ok('perp parent intersect made', shapes('intersect').length === 1, JSON.stringify(M.geoObjects().map((o) => o.type)));
+const ic3 = M.geoPointXY(shapes('intersect')[0]);
+ok('perp crossing is at (1,0)', !!ic3 && near(ic3.x, 1) && near(ic3.y, 0), JSON.stringify(ic3));
+M.geoReset();
+// The parallel is built from one point and one line, and that point has to sit
+// off the base line: geoClick takes an existing mark it lands on as the point, so
+// a point placed on the base itself would be swallowed by the tool's own click.
+M.geoClick('line', 0, 0, 0.3);                // y = 0
+M.geoClick('line', 4, 0, 0.3);
+M.geoClick('point', 1, 3, 0.3);               // C, above the base line
+M.geoClick('parallel', 1, 3, 0.3);            // snaps to C: the parallel through it
+M.geoClick('parallel', 3, 0, 0.3);            // on the base line: y = 3
+M.geoClick('point', 2, -2, 0.3);
+M.geoClick('point', 2, 5, 0.3);
+M.geoClick('segment', 2, -2, 0.3);            // x = 1 region: crosses y = 3 at (2,3)
+M.geoClick('segment', 2, 5, 0.3);
+M.geoClick('intersect', 2, 1, 0.3);           // on the vertical segment
+M.geoClick('intersect', 0, 3, 0.3);           // on the parallel body, away from its point
+ok('parallel parent intersect made', shapes('intersect').length === 1, JSON.stringify(M.geoObjects().map((o) => o.type)));
+const ic4 = M.geoPointXY(shapes('intersect')[0]);
+ok('parallel crossing is at (2,3)', !!ic4 && near(ic4.x, 2) && near(ic4.y, 3), JSON.stringify(ic4));
+
+console.log('--- intersect: the mark follows its parents ---');
+M.geoReset();
+M.geoClick('point', 0, 0, 0.3);               // A
+M.geoClick('point', 2, 2, 0.3);               // B  (line y = x)
+M.geoClick('point', 0, 2, 0.3);               // C
+M.geoClick('point', 2, 0, 0.3);               // D  (line y = 2 - x)
+M.geoClick('line', 0, 0, 0.3);
+M.geoClick('line', 2, 2, 0.3);
+M.geoClick('line', 0, 2, 0.3);
+M.geoClick('line', 2, 0, 0.3);
+M.geoClick('intersect', 1, 1, 0.3);
+M.geoClick('intersect', 1, 1, 0.3);
+const ix2 = shapes('intersect')[0];
+ok('mark exists before the move', shapes('intersect').length === 1 && !!M.geoPointXY(ix2), JSON.stringify(M.geoObjects().map((o) => o.type)));
+M.geoMove(find('B').id, 4, 0);                // first line is now y = 0
+ok('mark moved with the parent to (2,0)', (() => { const c = M.geoPointXY(ix2); return !!c && near(c.x, 2) && near(c.y, 0); })(),
+  JSON.stringify(M.geoPointXY(ix2)));
+
+console.log('--- intersect: the mark cannot be dragged ---');
+ok('geoMove on an intersect is refused', M.geoMove(ix2.id, 9, 9) === false, String(M.geoMove(ix2.id, 9, 9)));
+
+console.log('--- intersect: parallel lines make no mark ---');
+M.geoReset();
+M.geoClick('line', 0, 0, 0.3);
+M.geoClick('line', 4, 0, 0.3);                // y = 0
+M.geoClick('line', 0, 2, 0.3);
+M.geoClick('line', 4, 2, 0.3);                // y = 2
+const ixDepthBefore = M.undoDepth();
+M.geoClick('intersect', 1, 0, 0.3);
+M.geoClick('intersect', 1, 2, 0.3);
+ok('parallel lines make no intersect', shapes('intersect').length === 0, JSON.stringify(M.geoObjects().map((o) => o.type)));
+ok('a rejected pair takes no undo step', M.undoDepth() === ixDepthBefore, ixDepthBefore + ' -> ' + M.undoDepth());
+
+console.log('--- intersect: segments that only meet when extended make no mark ---');
+M.geoReset();
+M.geoClick('segment', 0, 0, 0.3);
+M.geoClick('segment', 1, 0, 0.3);             // y = 0, x in [0,1]
+M.geoClick('segment', 2, 1, 0.3);
+M.geoClick('segment', 3, 1, 0.3);             // y = 1, x in [2,3]: never touches the first
+M.geoClick('intersect', 0.5, 0, 0.3);
+M.geoClick('intersect', 2.5, 1, 0.3);
+ok('disjoint segments make no intersect', shapes('intersect').length === 0, JSON.stringify(M.geoObjects().map((o) => o.type)));
+M.geoReset();
+M.geoClick('segment', 0, 0, 0.3);
+M.geoClick('segment', 1, 1, 0.3);             // y = x, x in [0,1]
+M.geoClick('segment', 2, 0, 0.3);
+M.geoClick('segment', 2, 2, 0.3);             // x = 2: meets y = x only at (2,2), off the segment
+M.geoClick('intersect', 0.5, 0.5, 0.3);
+M.geoClick('intersect', 2, 1, 0.3);
+ok('crossing off the segment makes no intersect', shapes('intersect').length === 0, JSON.stringify(M.geoObjects().map((o) => o.type)));
+
+console.log('--- intersect: two collinear lines make no mark ---');
+M.geoReset();
+M.geoClick('line', 0, 0, 0.3);
+M.geoClick('line', 2, 2, 0.3);                // y = x
+M.geoClick('line', 1, 1, 0.3);
+M.geoClick('line', 5, 5, 0.3);                // the same line
+M.geoClick('intersect', 1, 1, 0.3);
+M.geoClick('intersect', 3, 3, 0.3);
+ok('collinear lines make no intersect', shapes('intersect').length === 0, JSON.stringify(M.geoObjects().map((o) => o.type)));
+
+console.log('--- intersect: deleting a parent removes it, one undo brings it back ---');
+M.geoReset();
+M.geoClick('point', 0, 0, 0.3);               // A
+M.geoClick('point', 2, 2, 0.3);               // B
+M.geoClick('point', 0, 2, 0.3);               // C
+M.geoClick('point', 2, 0, 0.3);               // D
+M.geoClick('line', 0, 0, 0.3);
+M.geoClick('line', 2, 2, 0.3);
+M.geoClick('line', 0, 2, 0.3);
+M.geoClick('line', 2, 0, 0.3);
+M.geoClick('intersect', 1, 1, 0.3);
+M.geoClick('intersect', 1, 1, 0.3);
+const ix3 = shapes('intersect')[0];
+ok('intersect exists before the delete', !!ix3, JSON.stringify(M.geoObjects().map((o) => o.type)));
+M.geoDelete(find('C').id);
+ok('deleting a parent removes the intersect', shapes('intersect').length === 0, JSON.stringify(M.geoObjects().map((o) => o.type)));
+M.geoUndo();
+ok('one undo restores the intersect', shapes('intersect').length === 1, JSON.stringify(M.geoObjects().map((o) => o.type)));
+const ic5 = M.geoPointXY(shapes('intersect')[0]);
+ok('restored intersect is still at (1,1)', !!ic5 && near(ic5.x, 1) && near(ic5.y, 1), JSON.stringify(ic5));
+
+console.log('--- intersect: an intersect mark is deletable and gets its own label ---');
+M.geoReset();
+M.geoClick('segment', 0, 0, 0.3);
+M.geoClick('segment', 4, 0, 0.3);             // y = 0
+M.geoClick('segment', 2, -2, 0.3);
+M.geoClick('segment', 2, 2, 0.3);             // x = 2, crossing y = 0 at (2,0)
+M.geoClick('intersect', 2, -1, 0.3);          // on the vertical
+M.geoClick('intersect', 1, 0, 0.3);           // on the horizontal
+const ix4 = shapes('intersect')[0];
+ok('intersect has a label', !!ix4 && !!ix4.label, JSON.stringify(ix4));
+ok('the marked crossing is at (2,0)', (() => { const c = M.geoPointXY(ix4); return !!c && near(c.x, 2) && near(c.y, 0); })(),
+  JSON.stringify(M.geoPointXY(ix4)));
+const lbls = M.geoObjects().map((o) => o.label).filter(Boolean);
+ok('no two figures share a label', new Set(lbls).size === lbls.length, JSON.stringify(lbls));
+const delHit = M.geoBodyNearest(2, 0, 0.15);
+ok('the body pass finds the intersect mark', !!delHit && delHit.type === 'intersect', JSON.stringify(delHit && delHit.type));
+M.geoDelete(ix4.id);
+ok('deleting the intersect removes it', shapes('intersect').length === 0, JSON.stringify(M.geoObjects().map((o) => o.type)));
+
+console.log('--- intersect: a saved intersect survives a reload, a broken one is dropped ---');
+M.geoReset();
+M.geoClick('point', 0, 0, 0.3);
+M.geoClick('point', 2, 2, 0.3);
+M.geoClick('point', 0, 2, 0.3);
+M.geoClick('point', 2, 0, 0.3);
+M.geoClick('line', 0, 0, 0.3);
+M.geoClick('line', 2, 2, 0.3);
+M.geoClick('line', 0, 2, 0.3);
+M.geoClick('line', 2, 0, 0.3);
+M.geoClick('intersect', 1, 1, 0.3);
+M.geoClick('intersect', 1, 1, 0.3);
+const goodIx = shapes('intersect')[0];
+// A round trip through JSON is what a save and a load amount to.
+M.setObjects(JSON.parse(JSON.stringify(M.geoObjects())));
+M.geoSanitize();
+ok('a valid intersect survives geoSanitize', shapes('intersect').length === 1, JSON.stringify(M.geoObjects().map((o) => o.type)));
+ok('the surviving intersect is still at (1,1)', (() => { const c = M.geoPointXY(shapes('intersect')[0]); return !!c && near(c.x, 1) && near(c.y, 1); })(),
+  JSON.stringify(M.geoPointXY(shapes('intersect')[0])));
+// Now move one parent so the two lines no longer meet where they used to, and
+// make them parallel: the mark has no position any more.
+M.geoMove(find('D').id, 0, 2);                // second line becomes y = 2, parallel to y = 2 - x? no
+M.geoReset();
+M.geoClick('segment', 0, 0, 0.3);
+M.geoClick('segment', 2, 2, 0.3);             // y = x
+M.geoClick('segment', 2, 0, 0.3);
+M.geoClick('segment', 4, 2, 0.3);             // y = x - 2: parallel to the first
+M.geoClick('intersect', 1, 1, 0.3);
+M.geoClick('intersect', 3, 1, 0.3);
+ok('parallel segments make no intersect to begin with', shapes('intersect').length === 0, JSON.stringify(M.geoObjects().map((o) => o.type)));
+// A stale intersect handed in from a save whose parents became parallel.
+const stale = M.geoObjects().concat([{ id: 999, type: 'intersect', label: 'Z', p: [M.geoObjects()[0].id, M.geoObjects()[2].id] }]);
+M.setObjects(stale);
+M.geoSanitize();
+ok('a stale intersect is dropped by geoSanitize', shapes('intersect').length === 0, JSON.stringify(M.geoObjects().map((o) => o.type)));
+
+console.log('--- naming: a perpendicular is named by its own label, not by repeated letters ---');
+M.geoReset();
+M.geoClick('point', -4, 0, 0.3);              // A
+M.geoClick('point', 4, 0, 0.3);               // B
+M.geoClick('line', -4, 0, 0.3);               // AB, the base the perpendicular is built on
+M.geoClick('line', 4, 0, 0.3);
+M.geoClick('point', 0, 3, 0.3);               // C, off the base line
+M.geoClick('perp', 0, 3, 0.3);                // snaps to C
+M.geoClick('perp', 2, 0, 0.3);                // on AB: the vertical x = 0
+const pr = shapes('perp')[0];
+ok('the perpendicular has its own label', !!pr && !!pr.label, JSON.stringify(pr));
+ok('the perpendicular label is not a point label',
+  M.geoObjects().filter((o) => o.type === 'point').map((o) => o.label).indexOf(pr.label) < 0,
+  pr.label);
+// The case that used to read "FGFG": the perpendicular passes through the base
+// line's own points, so naming it by them repeated their letters.
+ok('a perpendicular is named by label and base, once each',
+  M.geoFigureName(pr) === pr.label + ' ⊥ AB', M.geoFigureName(pr));
+M.geoClick('intersect', 0, 1, 0.3);
+M.geoClick('intersect', -2, 0, 0.3);
+const ixName = shapes('intersect')[0];
+ok('the intersect names both figures in full',
+  M.geoFigureName(M.geoFind(ixName.p[0])) + ' ∩ ' + M.geoFigureName(M.geoFind(ixName.p[1]))
+    === pr.label + ' ⊥ AB ∩ AB',
+  M.geoFigureName(M.geoFind(ixName.p[0])) + ' / ' + M.geoFigureName(M.geoFind(ixName.p[1])));
+ok('the named crossing is at (0,0)', (() => { const c = M.geoPointXY(ixName); return !!c && near(c.x, 0) && near(c.y, 0); })(),
+  JSON.stringify(M.geoPointXY(ixName)));
+ok('no two figures share a label with the perpendicular',
+  new Set(M.geoObjects().map((o) => o.label).filter(Boolean)).size
+    === M.geoObjects().filter((o) => o.label).length,
+  JSON.stringify(M.geoObjects().map((o) => o.label)));
+
+console.log('--- naming: a saved perpendicular with no label is named by its base alone ---');
+// A save from before these figures carried a label has none. The name must not
+// start with the separator, which would render as " ⊥ AB" and, in the list, as
+// "Perp  ⊥ AB".
+M.setObjects(M.geoObjects().map((o) => {
+  const c = Object.assign({}, o);
+  if (c.type === 'perp') delete c.label;
+  return c;
+}));
+const legacy = shapes('perp')[0];
+ok('an unlabelled perpendicular has no leading separator',
+  M.geoFigureName(legacy) === 'AB', JSON.stringify(M.geoFigureName(legacy)));
 
 console.log(failures ? '\n' + failures + ' FAILURE(S)' : '\nAll geometry core tests passed.');
 process.exit(failures ? 1 : 0);
