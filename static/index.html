@@ -776,6 +776,12 @@
             <button data-geo-tool="segment" type="button">Segment</button>
             <button data-geo-tool="line" type="button">Line</button>
             <button data-geo-tool="circle" type="button">Circle</button>
+            <button data-geo-tool="polygon" type="button">Polygon</button>
+            <button data-geo-tool="midpoint" type="button">Midpoint</button>
+            <button data-geo-tool="perp" type="button">Perpendicular</button>
+            <button data-geo-tool="parallel" type="button">Parallel</button>
+            <button data-geo-tool="distance" type="button">Distance</button>
+            <button data-geo-tool="angle" type="button">Angle</button>
             <button data-geo-tool="delete" type="button">Delete</button>
             <button id="geoUndoBtn" type="button">Undo</button>
             <button id="geoRedoBtn" type="button">Redo</button>
@@ -4958,11 +4964,37 @@ function geoSnapshot() {
   geoRedoStack = [];
 }
 
+// Types whose p holds only point ids: [id, id] or [id, id, id].
+const GEO_POINT_TYPE = { segment: true, line: true, circle: true, midpoint: true, distance: true, angle: true };
+// How many point ids each figure type expects (polygon varies, checked separately).
+const GEO_PLEN = { segment: 2, line: 2, circle: 2, midpoint: 2, distance: 2, angle: 3, perp: 2, parallel: 2, polygon: 3 };
+// Types whose second id is a line figure rather than a point.
+const GEO_LINE_REF = { perp: true, parallel: true };
+// Which types count as lines when a tool needs a line to build on.
+function geoIsLine(o) { return !!o && (o.type === 'line' || o.type === 'segment'); }
+
+// A point's own coords; a midpoint's are the average of its two parents. Everything
+// that needs coordinates goes through here, so figures attached to a midpoint
+// follow it when the parents move, while the midpoint itself stays derived.
+function geoPointXY(o) {
+  if (!o) return null;
+  if (o.type === 'point') return { x: o.x, y: o.y };
+  if (o.type === 'midpoint') {
+    const a = geoFind((o.p || [])[0]), b = geoFind((o.p || [])[1]);
+    if (!a || !b) return null;
+    const ca = geoPointXY(a), cb = geoPointXY(b);
+    if (!ca || !cb) return null;
+    return { x: (ca.x + cb.x) / 2, y: (ca.y + cb.y) / 2 };
+  }
+  return null;
+}
+
 // A, B ... Z, then A1, B1 ... The first unused name is returned, so deleting a
-// point frees its label again; two points never share one.
+// point frees its label again; two points never share one. Midpoints get labels
+// too, from the same pool, so no two marks can be confused.
 function geoNextLabel() {
   const used = {};
-  geoObjects.forEach((o) => { if (o.type === 'point') used[o.label] = true; });
+  geoObjects.forEach((o) => { if (o.type === 'point' || o.type === 'midpoint') used[o.label] = true; });
   for (let round = 0; round < 1000; round++) {
     const letters = round === 0 ? '' : String(round);
     for (let i = 0; i < 26; i++) {
@@ -4978,12 +5010,31 @@ function geoFind(id) {
   return null;
 }
 
-// Closest existing point within tol (world units), or null.
+// Closest existing point (or midpoint) within tol (world units), or null.
 function geoNearest(x, y, tol) {
   let best = null, bestD = tol;
   geoObjects.forEach((o) => {
-    if (o.type !== 'point') return;
-    const d = Math.hypot(o.x - x, o.y - y);
+    if (o.type !== 'point' && o.type !== 'midpoint') return;
+    const c = geoPointXY(o);
+    if (!c) return;
+    const d = Math.hypot(c.x - x, c.y - y);
+    if (d <= bestD) { best = o; bestD = d; }
+  });
+  return best;
+}
+
+// Closest segment/line within tol (world units), or null. Used by the perpendicular
+// and parallel tools, where the second click has to land on an existing line.
+function geoLineNearest(x, y, tol) {
+  let best = null, bestD = tol;
+  geoObjects.forEach((o) => {
+    if (!geoIsLine(o)) return;
+    const a = geoPointXY(o.p[0]), b = geoPointXY(o.p[1]);
+    if (!a || !b) return;
+    const dx = b.x - a.x, dy = b.y - a.y, len2 = dx * dx + dy * dy;
+    let t = len2 ? ((x - a.x) * dx + (y - a.y) * dy) / len2 : 0;
+    if (o.type === 'segment') t = Math.max(0, Math.min(1, t));
+    const d = Math.hypot(a.x + t * dx - x, a.y + t * dy - y);
     if (d <= bestD) { best = o; bestD = d; }
   });
   return best;
@@ -5012,7 +5063,77 @@ function geoClick(tool, x, y, tol) {
     const id = geoResolvePoint(tool, x, y, tol);
     return { id: id, shape: null };
   }
-  if (tool !== 'segment' && tool !== 'line' && tool !== 'circle') return null;
+  if (tool === 'polygon') {
+    // Click points in order; clicking the first one again (with at least three
+    // vertices) closes the polygon. A click inside a running polygon only adds
+    // a vertex, so it snapshots.
+    const hit = geoNearest(x, y, tol);
+    if (geoPending && geoPending.type === 'polygon') {
+      const ids = geoPending.ids;
+      if (hit && hit.id === ids[0] && ids.length >= 3) {
+        geoPending = null;
+        geoSnapshot();
+        const obj = { id: geoNextNumericId++, type: 'polygon', p: ids };
+        geoObjects.push(obj);
+        return { id: obj.id, shape: obj };
+      }
+      if (!hit) geoSnapshot();                // a new vertex is the change
+      const id = geoResolvePoint(tool, x, y, tol);
+      geoPending.ids.push(id);
+      return { id: id, shape: null };
+    }
+    if (!hit) geoSnapshot();                  // the new point is the change
+    const id = geoResolvePoint(tool, x, y, tol);
+    geoPending = { type: 'polygon', ids: [id] };
+    return { id: id, shape: null };
+  }
+  if (tool === 'perp' || tool === 'parallel') {
+    // First click: the point. Second click: must land on a segment or line.
+    const line = geoLineNearest(x, y, tol);
+    if (geoPending && (geoPending.type === 'perp' || geoPending.type === 'parallel')) {
+      geoPending = null;
+      if (!line) return null;                 // no line under the click: nothing happens
+      geoSnapshot();
+      const obj = { id: geoNextNumericId++, type: tool, p: [geoPending.id, line.id] };
+      geoObjects.push(obj);
+      return { id: obj.id, shape: obj };
+    }
+    if (!geoPending) {
+      if (!geoNearest(x, y, tol)) geoSnapshot();
+      const id = geoResolvePoint(tool, x, y, tol);
+      geoPending = { type: tool, id: id };
+      return { id: id, shape: null };
+    }
+    return null;
+  }
+  if (tool === 'angle') {
+    // Three clicks: arm, vertex, arm (vertex in the middle of p).
+    const hit = geoNearest(x, y, tol);
+    if (geoPending && geoPending.type === 'angle') {
+      const ids = geoPending.ids;
+      if (ids.length === 1) {                 // second click: the vertex
+        if (!hit) geoSnapshot();              // a new point is the change
+        const id2 = geoResolvePoint(tool, x, y, tol);
+        if (id2 === ids[0]) { geoPending = { type: 'angle', ids: [id2] }; return null; }  // vertex on the arm: restart
+        ids.push(id2);
+        return { id: id2, shape: null };
+      }
+      if (!hit) geoSnapshot();                // the arm's point may be new: snapshot first
+      const id = geoResolvePoint(tool, x, y, tol);
+      if (id === ids[1]) { geoPending = { type: 'angle', ids: [ids[0], ids[1]] }; return null; }  // arm through vertex: restart
+      geoPending = null;
+      geoSnapshot();
+      const obj = { id: geoNextNumericId++, type: 'angle', p: [ids[0], ids[1], id] };
+      geoObjects.push(obj);
+      return { id: obj.id, shape: obj };
+    }
+    if (!hit) geoSnapshot();                  // the new point is the change
+    const id = geoResolvePoint(tool, x, y, tol);
+    geoPending = { type: 'angle', ids: [id] };
+    return { id: id, shape: null };
+  }
+  if (tool !== 'segment' && tool !== 'line' && tool !== 'circle'
+    && tool !== 'midpoint' && tool !== 'distance') return null;
   const hit = geoNearest(x, y, tol);
   if (!geoPending) {
     if (!hit) geoSnapshot();                  // the new point is the change
@@ -5040,18 +5161,34 @@ function geoMove(id, x, y) {
   return true;
 }
 
-// Deleting a point also drops every figure built from it; the snapshot taken by
-// geoSnapshot means one undo restores all of them.
+// Every id in the closure of `id`: the object itself plus everything built from
+// it, transitively (point -> midpoint -> a segment on that midpoint, and so on).
+// Deleting uses this set, and the snapshot taken beforehand means one undo
+// restores the whole family.
+function geoRemovalSet(id) {
+  const set = {};
+  set[id] = true;
+  let added = true;
+  while (added) {
+    added = false;
+    geoObjects.forEach((o) => {
+      if (set[o.id]) return;
+      const ps = o.p || [];
+      for (let i = 0; i < ps.length; i++) {
+        if (set[ps[i]]) { set[o.id] = true; added = true; break; }
+      }
+    });
+  }
+  return set;
+}
+
 function geoDelete(id) {
   const o = geoFind(id);
   if (!o) return false;
   geoSnapshot();
-  if (o.type === 'point') {
-    geoObjects = geoObjects.filter((it) => it.id !== id && (it.p || []).indexOf(id) < 0);
-  } else {
-    geoObjects = geoObjects.filter((it) => it.id !== id);
-  }
-  if (geoPending && geoPending.id === id) geoPending = null;
+  const doomed = geoRemovalSet(id);
+  geoObjects = geoObjects.filter((it) => !doomed[it.id]);
+  if (geoPending && doomed[geoPending.id]) geoPending = null;
   return true;
 }
 
@@ -5071,28 +5208,66 @@ function geoRedo() {
   return true;
 }
 
-// Length for a segment, radius for a circle, null where it does not apply
-// (an infinite line has no length, and a line through one point is undefined).
+// Measure for the figure: length for a segment, radius for a circle, distance for
+// a distance mark, degrees (0..180) for an angle, area for a polygon, null where
+// it does not apply (an infinite line, a midpoint, a perpendicular/parallel).
 function geoMeasure(obj) {
   if (!obj) return null;
+  if (obj.type === 'polygon') {
+    // map passes (element, index, array) to its callback: wrap instead of passing
+    // geoPointXY directly, or the index would arrive as the object.
+    const vs = (obj.p || []).map((id) => geoPointXY(geoFind(id)));
+    if (vs.some((v) => !v)) return null;
+    let sum = 0;
+    for (let i = 0; i < vs.length; i++) {
+      const a = vs[i], b = vs[(i + 1) % vs.length];
+      sum += a.x * b.y - b.x * a.y;
+    }
+    return Math.abs(sum) / 2;
+  }
   const a = geoFind((obj.p || [])[0]);
   const b = geoFind((obj.p || [])[1]);
   if (!a || !b) return null;
-  const d = Math.hypot(b.x - a.x, b.y - a.y);
+  const ca = geoPointXY(a), cb = geoPointXY(b);
+  if (!ca || !cb) return null;
+  if (obj.type === 'distance') return Math.hypot(cb.x - ca.x, cb.y - ca.y);
+  if (obj.type === 'angle') {
+    const c = geoPointXY(geoFind(obj.p[1]));
+    const e = geoPointXY(geoFind(obj.p[2]));
+    if (!c || !e) return null;
+    let ang = Math.atan2(e.y - c.y, e.x - c.x) - Math.atan2(ca.y - c.y, ca.x - c.x);
+    while (ang <= -Math.PI) ang += 2 * Math.PI;
+    while (ang > Math.PI) ang -= 2 * Math.PI;
+    return Math.abs(ang) * 180 / Math.PI;
+  }
+  const d = Math.hypot(cb.x - ca.x, cb.y - ca.y);
   if (obj.type === 'segment') return d;
   if (obj.type === 'circle') return d;
   return null;
 }
 
-// Drop figures that lost a point and points that are malformed. Used after
+// Drop figures that lost a dependency and malformed points. Used after
 // loading saved data so a damaged save degrades instead of breaking the canvas.
+// Dependencies are removed iteratively: deleting a point must drop midpoints
+// built on it, and figures built on those midpoints too.
 function geoSanitize() {
-  const ids = {};
   geoObjects = geoObjects.filter((o) => o && (o.type === 'point'
     ? (typeof o.id === 'number' && isFinite(o.x) && isFinite(o.y))
-    : (o.type === 'segment' || o.type === 'line' || o.type === 'circle') && Array.isArray(o.p) && o.p.length === 2));
-  geoObjects.forEach((o) => { ids[o.id] = true; });
-  geoObjects = geoObjects.filter((o) => o.type === 'point' || (ids[o.p[0]] && ids[o.p[1]]));
+    : GEO_PLEN[o.type] !== undefined && Array.isArray(o.p)));
+  for (;;) {
+    const ids = {};
+    geoObjects.forEach((o) => { ids[o.id] = true; });
+    const kept = geoObjects.filter((o) => {
+      if (o.type === 'point') return true;
+      const ps = o.p;
+      if (GEO_PLEN[o.type] !== undefined && ps.length !== GEO_PLEN[o.type]) return false;
+      if (o.type === 'polygon') return ps.length >= 3 && ps.every((p) => ids[p]);
+      if (GEO_LINE_REF[o.type]) return ids[ps[0]] && geoIsLine(geoFind(ps[1]));
+      return ps.every((p) => ids[p]);
+    });
+    if (kept.length === geoObjects.length) { geoObjects = kept; break; }
+    geoObjects = kept;
+  }
   return geoObjects;
 }
 
@@ -5127,6 +5302,12 @@ const GEO_HINTS = {
   segment: 'အမှတ် ၂ ခုနှိပ်ရင် အပိုင်းအစ ရေးတယ်။',
   line: 'အမှတ် ၂ ခုနှိပ်ရင် မျဉ်းတန်းဆွဲတယ်။',
   circle: 'ဗဟို၊ ပြီးရင် စက်ဝန်းပေါ်ကအမှတ် နှိပ်ရင် စက်ဝန်းဆွဲတယ်။',
+  polygon: 'အမှတ်တွေ တစ်ဆက်ပြီးနှိပ်ပါ။ ပထမအမှတ်ကို ပြန်နှိပ်ရင် ပိတ်တယ်၊ ဧရိယာပြတယ်။',
+  midpoint: 'အမှတ် ၂ ခုနှိပ်ရင် အလယ်အမှတ် ထုတ်တယ် (ရွှေ့လို့မရ၊ တခြားပုံတွေမှာ သုံးလို့ရ)။',
+  perp: 'အမှတ်တစ်ခုနဲ့ မျဉ်းတစ်ကြောင်းနှိပ်ရင် ထောင့်မှန်မျဉ်းဆွဲတယ်။',
+  parallel: 'အမှတ်တစ်ခုနဲ့ မျဉ်းတစ်ကြောင်းနှိပ်ရင် အပြိုင်မျဉ်းဆွဲတယ်။',
+  distance: 'အမှတ် ၂ ခုနှိပ်ရင် အကွာအဝေးပြတယ်။',
+  angle: 'အမှတ် ၃ ခုနှိပ်ပါ (အလယ်က ထောင့်စွန်း) — ဒီဂရီ ၀-၁၈၄ ထွက်တယ်။',
   delete: 'နှိပ်တဲ့ အမှတ်/ပုံကို ဖျက်တယ် (အမှတ်ဖျက်ရင် သုံးတဲ့ပုံတွေပါ)။'
 };
 
@@ -5205,14 +5386,105 @@ function geoDraw() {
   if (y0 <= 0 && y1 >= 0) { const p = geoToPx(0, 0); ctx.beginPath(); ctx.moveTo(0, p.y); ctx.lineTo(cssW, p.y); ctx.stroke(); }
   if (x0 <= 0 && x1 >= 0) { const p = geoToPx(0, 0); ctx.beginPath(); ctx.moveTo(p.x, 0); ctx.lineTo(p.x, cssH); ctx.stroke(); }
 
+  // Draw an infinite line through two world points, clipped to the canvas.
+  const drawInfinite = (wx1, wy1, wx2, wy2) => {
+    const pa = geoToPx(wx1, wy1), pb = geoToPx(wx2, wy2);
+    const dx = pb.x - pa.x, dy = pb.y - pa.y;
+    if (dx === 0 && dy === 0) return;
+    let t0 = -1e6, t1 = 1e6;
+    const clip = (p, d, lo, hi) => {
+      if (d === 0) return;
+      const ta = (lo - p) / d, tb = (hi - p) / d;
+      t0 = Math.max(t0, Math.min(ta, tb));
+      t1 = Math.min(t1, Math.max(ta, tb));
+    };
+    clip(pa.x, dx, 0, cssW); clip(pa.y, dy, 0, cssH);
+    if (t1 < t0) return;
+    ctx.beginPath();
+    ctx.moveTo(pa.x + dx * t0, pa.y + dy * t0);
+    ctx.lineTo(pa.x + dx * t1, pa.y + dy * t1);
+    ctx.stroke();
+  };
+
   // Figures first so the dots sit on top of the lines that pass through them.
   geoObjects.forEach((o) => {
     if (o.type === 'point') return;
-    const a = geoFind(o.p[0]), b = geoFind(o.p[1]);
-    if (!a || !b) return;
-    const pa = geoToPx(a.x, a.y), pb = geoToPx(b.x, b.y);
     ctx.strokeStyle = '#0b62d6';
     ctx.lineWidth = 2;
+
+    if (o.type === 'polygon') {
+      const vs = (o.p || []).map((id) => geoPointXY(geoFind(id))).filter(Boolean);
+      if (vs.length < 3) return;
+      const area = geoMeasure(o);
+      ctx.beginPath();
+      vs.forEach((v, i) => {
+        const p = geoToPx(v.x, v.y);
+        if (i === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y);
+      });
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(11, 98, 214, 0.08)';
+      ctx.fill();
+      ctx.stroke();
+      if (area !== null) {
+        let cx = 0, cy = 0;
+        vs.forEach((v) => { cx += v.x; cy += v.y; });
+        const p = geoToPx(cx / vs.length, cy / vs.length);
+        ctx.font = '12px sans-serif';
+        ctx.fillStyle = '#0b62d6';
+        ctx.textAlign = 'center';
+        ctx.fillText('Area = ' + (Math.round(area * 100) / 100), p.x, p.y);
+      }
+      return;
+    }
+
+    if (o.type === 'perp' || o.type === 'parallel') {
+      // The point plus the line it is built against: same point, direction either
+      // rotated 90° (perp) or kept (parallel). Drawn as an infinite line.
+      const c = geoPointXY(geoFind(o.p[0])), line = geoFind(o.p[1]);
+      if (!c || !line) return;
+      const lc1 = geoPointXY(line.p[0]), lc2 = geoPointXY(line.p[1]);
+      if (!lc1 || !lc2) return;
+      const dx = lc2.x - lc1.x, dy = lc2.y - lc1.y;
+      const ex = o.type === 'perp' ? -dy : dx;
+      const ey = o.type === 'perp' ? dx : dy;
+      drawInfinite(c.x, c.y, c.x + ex, c.y + ey);
+      return;
+    }
+
+    if (o.type === 'midpoint') {
+      const c = geoPointXY(o);
+      if (!c) return;
+      const p = geoToPx(c.x, c.y);
+      ctx.beginPath();                       // hollow square: a derived mark, not a point
+      ctx.rect(p.x - 4, p.y - 4, 8, 8);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+      ctx.strokeStyle = '#0b62d6';
+      ctx.stroke();
+      return;
+    }
+
+    if (o.type === 'angle') {
+      const a = geoPointXY(geoFind(o.p[0]));
+      const v = geoPointXY(geoFind(o.p[1]));
+      const e = geoPointXY(geoFind(o.p[2]));
+      if (!a || !v || !e) return;
+      const pv = geoToPx(v.x, v.y), pa = geoToPx(a.x, a.y), pe = geoToPx(e.x, e.y);
+      ctx.beginPath(); ctx.moveTo(pv.x, pv.y); ctx.lineTo(pa.x, pa.y); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(pv.x, pv.y); ctx.lineTo(pe.x, pe.y); ctx.stroke();
+      const m = geoMeasure(o);
+      if (m === null) return;
+      const mid = (Math.atan2(pa.y - pv.y, pa.x - pv.x) + Math.atan2(pe.y - pv.y, pe.x - pv.x)) / 2;
+      ctx.font = '12px sans-serif';
+      ctx.fillStyle = '#0b62d6';
+      ctx.textAlign = 'center';
+      ctx.fillText((Math.round(m * 100) / 100) + '°', pv.x + 22 * Math.cos(mid), pv.y + 22 * Math.sin(mid));
+      return;
+    }
+
+    const a = geoPointXY(geoFind(o.p[0])), b = geoPointXY(geoFind(o.p[1]));
+    if (!a || !b) return;
+    const pa = geoToPx(a.x, a.y), pb = geoToPx(b.x, b.y);
     if (o.type === 'circle') {
       const r = geoMeasure(o);
       if (r === null) return;
@@ -5222,21 +5494,13 @@ function geoDraw() {
     } else if (o.type === 'line') {
       // An infinite line: clip it to the canvas rectangle by walking the
       // parametric form until it leaves the view on both ends.
-      const dx = pb.x - pa.x, dy = pb.y - pa.y;
-      if (dx === 0 && dy === 0) return;
-      let t0 = -1e6, t1 = 1e6;
-      const clip = (p, d, lo, hi) => {
-        if (d === 0) return;
-        const ta = (lo - p) / d, tb = (hi - p) / d;
-        t0 = Math.max(t0, Math.min(ta, tb));
-        t1 = Math.min(t1, Math.max(ta, tb));
-      };
-      clip(pa.x, dx, 0, cssW); clip(pa.y, dy, 0, cssH);
-      if (t1 < t0) return;
-      ctx.beginPath();
-      ctx.moveTo(pa.x + dx * t0, pa.y + dy * t0);
-      ctx.lineTo(pa.x + dx * t1, pa.y + dy * t1);
-      ctx.stroke();
+      drawInfinite(a.x, a.y, b.x, b.y);
+    } else if (o.type === 'distance') {
+      // A dashed measure between the two points rather than a solid segment.
+      ctx.save();
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath(); ctx.moveTo(pa.x, pa.y); ctx.lineTo(pb.x, pb.y); ctx.stroke();
+      ctx.restore();
     } else {
       ctx.beginPath(); ctx.moveTo(pa.x, pa.y); ctx.lineTo(pb.x, pb.y); ctx.stroke();
     }
@@ -5260,11 +5524,20 @@ function geoDraw() {
 
   // Length / radius of the figure nearest the last click, drawn along the figure.
   geoObjects.forEach((o) => {
-    if (o.type === 'point' || o.type === 'line') return;
-    const a = geoFind(o.p[0]), b = geoFind(o.p[1]);
+    if (o.type === 'point' || o.type === 'line' || o.type === 'polygon'
+      || o.type === 'angle' || o.type === 'perp' || o.type === 'parallel') return;
+    const a = geoPointXY(geoFind(o.p[0])), b = geoPointXY(geoFind(o.p[1]));
     if (!a || !b) return;
     const v = geoMeasure(o);
     if (v === null) return;
+    if (o.type === 'midpoint') {
+      const p = geoToPx(a.x, a.y);
+      ctx.font = 'bold 13px sans-serif';
+      ctx.fillStyle = '#111111';
+      ctx.textAlign = 'left';
+      ctx.fillText(o.label, p.x + 8, p.y - 8);
+      return;
+    }
     const pa = geoToPx(a.x, a.y), pb = geoToPx(b.x, b.y);
     const mx = (pa.x + pb.x) / 2, my = (pa.y + pb.y) / 2;
     const label = (o.type === 'circle' ? 'r = ' : '') + (Math.round(v * 100) / 100);
@@ -5289,6 +5562,24 @@ function geoRenderList() {
     if (o.type === 'point') {
       text = o.label +
         ' (' + Math.round(o.x * 100) / 100 + ', ' + Math.round(o.y * 100) / 100 + ')';
+    } else if (o.type === 'midpoint') {
+      const a = geoFind(o.p[0]), b = geoFind(o.p[1]);
+      if (!a || !b) return '';
+      text = o.label + ' = Mid ' + a.label + b.label;
+    } else if (o.type === 'distance') {
+      const a = geoFind(o.p[0]), b = geoFind(o.p[1]);
+      if (!a || !b) return '';
+      text = 'Dist ' + a.label + b.label + ' = ' + (Math.round(geoMeasure(o) * 100) / 100);
+    } else if (o.type === 'angle') {
+      const a = geoFind(o.p[0]), v = geoFind(o.p[1]), e = geoFind(o.p[2]);
+      if (!a || !v || !e) return '';
+      text = 'Angle ' + a.label + v.label + e.label + ' = ' + (Math.round(geoMeasure(o) * 100) / 100) + '°';
+    } else if (o.type === 'polygon') {
+      text = 'Polygon Area = ' + (Math.round(geoMeasure(o) * 100) / 100);
+    } else if (o.type === 'perp' || o.type === 'parallel') {
+      const pt = geoFind(o.p[0]), line = geoFind(o.p[1]);
+      if (!pt || !line) return '';
+      text = (o.type === 'perp' ? 'Perp ' : 'Parallel ') + pt.label + ' ⊥/∥ Line';
     } else {
       const a = geoFind(o.p[0]), b = geoFind(o.p[1]);
       if (!a || !b) return '';

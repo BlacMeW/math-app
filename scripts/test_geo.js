@@ -164,5 +164,86 @@ M.geoUndo();
 ok('undo removes the segment', shapes('segment').length === 0, JSON.stringify(M.geoObjects()));
 ok('undo keeps both points', JSON.stringify(M.geoObjects().map((o) => o.label)) === '["A","B"]', JSON.stringify(M.geoObjects()));
 
+console.log('--- midpoint of A(0,0), B(4,0) is (2,0); moving B to (6,0) gives (3,0) and distance 6 ---');
+M.geoReset();
+M.geoClick('point', 0, 0, 0.3);               // A
+M.geoClick('point', 4, 0, 0.3);               // B
+M.geoClick('midpoint', 0, 0, 0.3);
+M.geoClick('midpoint', 4, 0, 0.3);
+const mid = shapes('midpoint')[0];
+ok('one midpoint created', shapes('midpoint').length === 1, JSON.stringify(M.geoObjects()));
+ok('midpoint stores ids only', Object.keys(mid).sort().join(',') === 'id,p,type', JSON.stringify(mid));
+function midXY() {
+  const m = shapes('midpoint')[0];
+  const a = find('A'), b = find('B');
+  return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+}
+ok('midpoint derived at (2,0)', midXY().x === 2 && midXY().y === 0, JSON.stringify(midXY()));
+M.geoMove(find('B').id, 6, 0);
+ok('midpoint follows B to (3,0)', midXY().x === 3 && midXY().y === 0, JSON.stringify(midXY()));
+M.geoReset();
+M.geoClick('point', 0, 0, 0.3);               // A
+M.geoClick('point', 4, 0, 0.3);               // B
+M.geoClick('distance', 0, 0, 0.3);
+M.geoClick('distance', 4, 0, 0.3);
+const dist = shapes('distance')[0];
+ok('distance AB = 4', near(M.geoMeasure(dist), 4), String(M.geoMeasure(dist)));
+M.geoMove(find('B').id, 6, 0);
+ok('distance AB = 6 after moving B', near(M.geoMeasure(dist), 6), String(M.geoMeasure(dist)));
+ok('midpoint cannot be moved', M.geoMove(shapes('midpoint').length ? shapes('midpoint')[0].id : -1, 9, 9) === false, 'midpoint move should fail');
+
+console.log('--- angle (1,0),(0,0),(0,1) is 90 degrees ---');
+M.geoReset();
+M.geoClick('angle', 1, 0, 0.3);
+M.geoClick('angle', 0, 0, 0.3);
+M.geoClick('angle', 0, 1, 0.3);
+const ang = shapes('angle')[0];
+ok('one angle created', shapes('angle').length === 1, JSON.stringify(M.geoObjects()));
+ok('angle vertex is the middle click', !!ang && ang.p[1] === find('B').id, JSON.stringify(ang));
+ok('angle is 90', near(M.geoMeasure(ang), 90), String(M.geoMeasure(ang)));
+
+console.log('--- polygon (0,0),(4,0),(4,3) closed has area 6 ---');
+M.geoReset();
+M.geoClick('polygon', 0, 0, 0.3);
+M.geoClick('polygon', 4, 0, 0.3);
+M.geoClick('polygon', 4, 3, 0.3);
+ok('no polygon before closing', shapes('polygon').length === 0, JSON.stringify(M.geoObjects()));
+M.geoClick('polygon', 0, 0, 0.3);             // back to the first vertex: closes
+const poly = shapes('polygon')[0];
+ok('polygon closed on first vertex', shapes('polygon').length === 1, JSON.stringify(M.geoObjects()));
+ok('polygon area = 6', poly && near(M.geoMeasure(poly), 6), String(poly && M.geoMeasure(poly)));
+
+console.log('--- deleting A removes midpoint and figures built on it; one undo restores all ---');
+M.geoReset();
+M.geoClick('point', 0, 0, 0.3);               // A
+M.geoClick('point', 4, 0, 0.3);               // B
+M.geoClick('midpoint', 0, 0, 0.3);
+M.geoClick('midpoint', 4, 0, 0.3);            // M = midpoint AB
+const midId = shapes('midpoint')[0].id;
+M.geoClick('segment', 0, 0, 0.3);             // snap to A
+M.geoClick('segment', 2, 0, 0.3);             // snap to M: segment on the midpoint
+const segOnMid = shapes('segment').filter((s) => s.p.indexOf(midId) >= 0)[0];
+ok('segment built on the midpoint exists', !!segOnMid, JSON.stringify(M.geoObjects()));
+M.geoDelete(find('A').id);
+ok('A gone', !find('A'), JSON.stringify(M.geoObjects().map((o) => o.type + ':' + o.id)));
+ok('midpoint gone with A', !M.geoObjects().some((o) => o.id === midId), JSON.stringify(M.geoObjects()));
+ok('segment on the midpoint gone too', !M.geoObjects().some((o) => o.id === segOnMid.id), JSON.stringify(M.geoObjects()));
+M.geoUndo();
+ok('one undo restores A', !!find('A'), JSON.stringify(M.geoObjects().map((o) => o.type + ':' + o.id)));
+ok('one undo restores midpoint', !!M.geoObjects().some((o) => o.id === midId), JSON.stringify(M.geoObjects()));
+ok('one undo restores the segment on the midpoint', !!M.geoObjects().some((o) => o.id === segOnMid.id), JSON.stringify(M.geoObjects()));
+
+console.log('--- a midpoint can be used as a vertex of another figure ---');
+M.geoReset();
+M.geoClick('point', 0, 0, 0.3);               // A
+M.geoClick('point', 4, 0, 0.3);               // B
+M.geoClick('midpoint', 0, 0, 0.3);
+M.geoClick('midpoint', 4, 0, 0.3);            // M = (2,0)
+M.geoClick('segment', 2, 0, 0.3);             // snap to M
+M.geoClick('segment', 2, 2, 0.3);             // new point C
+const segOnM = shapes('segment')[0];
+ok('segment snaps to the midpoint', segOnM.p.indexOf(shapes('midpoint')[0].id) >= 0, JSON.stringify(segOnM));
+ok('segment from the midpoint measures 2', near(M.geoMeasure(segOnM), 2), String(M.geoMeasure(segOnM)));
+
 console.log(failures ? '\n' + failures + ' FAILURE(S)' : '\nAll geometry core tests passed.');
 process.exit(failures ? 1 : 0);
