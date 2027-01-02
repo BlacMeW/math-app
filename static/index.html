@@ -330,6 +330,12 @@
     width: 30px; height: 30px; padding: 0; font-size: 1.05rem; line-height: 1;
     display: inline-flex; align-items: center; justify-content: center;
   }
+  /* The "+" button must stay a 32x32 square: override button.primary's
+     flex:1 and padding so it never stretches next to the title. */
+  #calcAddBtn {
+    width: 32px; height: 32px; flex: 0 0 auto; padding: 0;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
   #calcExprs { display: flex; flex-direction: column; gap: 8px; }
   .calc-row {
     display: flex; align-items: flex-start; gap: 7px;
@@ -397,7 +403,7 @@
     position: absolute; z-index: 5; pointer-events: none;
     background: rgba(255,255,255,.96); border: 1px solid var(--border);
     border-radius: 8px; padding: 4px 9px;
-    font-family: var(--mono); font-size: .78rem; color: var(--text);
+    font-family: var(--mono); font-size: .78rem; color: #111111;
     box-shadow: 0 2px 10px rgba(0,0,0,.15);
     transform: translate(-50%, -130%); white-space: nowrap;
   }
@@ -3081,7 +3087,7 @@ const CALC_PARAM_VALUES = {}; // name -> value, persists across re-render
 // Special-point markers (intercepts, extrema, intersections) and click tooltip.
 let calcFeatures = [];      // [{x, y, type, color}] computed on each draw
 const calcSliderAnims = {}; // name -> requestAnimationFrame id while animating
-let calcTip = null;         // {px, py} css coords of the open (x, y) tooltip
+let calcTip = null;         // {px, py, expr, pv} open (x, y) tooltip + owning curve id
 
 // ---- Expression tokenizer ----
 // Accepts ^ for powers, implicit multiplication and a few friendly aliases.
@@ -3178,7 +3184,7 @@ function calcCompile(source, vars, opts) {
   // Implicit multiplication: 2x, 2sin(x), (x+1)(x-1), x sin(x).
   // A name only counts as a *value* when it can stand alone (variable, constant or
   // single-argument function); otherwise it is a function header and its "(" follows.
-  const isValueName = (v) => v === 'x' || v === 't' || isParam(v) || (hasY && v === 'y')
+  const isValueName = (v) => v === 'x' || isParam(v) || (hasY && v === 'y')
     || Object.prototype.hasOwnProperty.call(CALC_CONSTS, v)
     || (CALC_FNS1[v] !== undefined && !CALC_FNS2[v]);
   const toks2 = [];
@@ -3186,25 +3192,35 @@ function calcCompile(source, vars, opts) {
     const cur = toks[k], prev = toks[k - 1];
     if (prev) {
       // A bare function name ("sin x", "sqrt 2") takes the next value as its
-      // argument, so no implicit multiplication is inserted there.
-      // Peek at the *emitted* tail (toks2): an implicit "*" may already sit
-      // between the name and "(", and that must not hide the fact that "("
-      // directly follows the name (a function call).
-      let m = toks2.length - 1;
-      if (m >= 0 && toks2[m].t === '*') m--;
+      // argument, so no implicit multiplication is inserted there. But a "("
+      // directly after a name is always the argument list of a call, even when an
+      // implicit "*" sits between the name and "(" (2min(x,3): the "*" was
+      // inserted before the name, not after it).
+      // Only single-argument functions may be called bare: a "(" after min/max/
+      // atan2/pow is the argument list, so no implicit "*" may split "name (".
+      const nextIsOpenParen = k + 1 < toks.length && toks[k + 1].t === '(';
       const prevIsBareFnCall = prev.t === 'name' && CALC_FNS1[prev.v] !== undefined
-        && !(toks2[m] && toks2[m].t === '(');
+        && CALC_FNS2[prev.v] === undefined
+        && !nextIsOpenParen;
       const prevEndsValue = prev.t === 'num' || prev.t === ')' || (prev.t === 'name' && isValueName(prev.v) && !prevIsBareFnCall);
       let curStartsValue;
       if (cur.t === '(') {
         // "(" after ")" starts a new operand ((x+1)(x-1)); after a number or a
         // value name (x, pi, e) it is implicit multiplication (2(x+1), x(x+1));
         // after a function header it is the argument list and takes no operator.
-        curStartsValue = prev.t === ')' || prev.t === 'num' || (prev.t === 'name' && isValueName(prev.v));
+        // Multi-argument names (min, max, atan2, pow) are always headers, so even
+        // "2min(x,3)" keeps its "(" as the argument list.
+        curStartsValue = prev.t === ')' || prev.t === 'num'
+          || (prev.t === 'name' && isValueName(prev.v));
       } else if (cur.t === 'num') {
         curStartsValue = true;
       } else if (cur.t === 'name') {
-        curStartsValue = isValueName(cur.v);
+        // A value followed by a function name is implicit multiplication: 2min(x,3)
+        // is 2*min(x,3). The name still opens its own argument list (the "(" after
+        // it is not treated as a new operand because prev is now the name, not a
+        // value). Multi-argument names are NOT values, but they can still be
+        // multiplied by a preceding value.
+        curStartsValue = isValueName(cur.v) || CALC_FNS1[cur.v] !== undefined;
       } else {
         curStartsValue = false;
       }
@@ -3282,7 +3298,7 @@ function calcCompile(source, vars, opts) {
     if (tk.t === 'name') {
       next();
       const name = tk.v;
-      if (name === 'x' || name === 't') return (x) => x;
+      if (name === 'x') return (x) => x;
       // Second input, used by implicit relations such as "x^2 + y^2 = 9".
       if (hasY && name === 'y') return (x, y) => y;
       // Slider parameter: read the live value so dragging the slider updates the plot.
@@ -3382,7 +3398,7 @@ function calcFreeParams(src, opts) {
   toks.forEach((tk) => {
     if (tk.t !== 'name') return;
     const v = tk.v;
-    if (v === 'x' || v === 't') return;
+    if (v === 'x') return;
     if (skipY && v === 'y') return;
     if (Object.prototype.hasOwnProperty.call(CALC_CONSTS, v)) return;
     if (CALC_FNS1[v] !== undefined) return;
@@ -3437,6 +3453,8 @@ function calcSliderAnim(name) {
   calcRenderSliders();
 }
 
+let calcSlidersKey = null;  // signature of the currently rendered slider rows
+
 function calcRenderSliders() {
   const box = $('calcSliders');
   if (!box) return;
@@ -3445,6 +3463,22 @@ function calcRenderSliders() {
     const used = calcItems.some((it) => (it.pnames || []).indexOf(n) >= 0);
     if (!used) { calcStopAnim(n); const i = calcParamNames.indexOf(n); if (i >= 0) calcParamNames.splice(i, 1); }
   });
+  // Rebuild only when the rendered set (names + play state) actually changed.
+  // Otherwise refresh values in place: a rebuild on every keystroke would
+  // destroy slider rows and steal focus/caret from whatever the user is using.
+  const key = calcParamNames.map((n) => n + (calcSliderAnims[n] ? '+' : '-')).join(',');
+  if (key === calcSlidersKey) {
+    calcParamNames.forEach((name) => {
+      const val = typeof CALC_PARAM_VALUES[name] === 'number' ? CALC_PARAM_VALUES[name] : 1;
+      const rng = box.querySelector('input[data-param="' + name + '"]');
+      const out = box.querySelector('[data-val="' + name + '"]');
+      // Never touch the row the user is currently dragging.
+      if (rng && document.activeElement !== rng) rng.value = String(val);
+      if (out) out.textContent = val.toFixed(1);
+    });
+    return;
+  }
+  calcSlidersKey = key;
   box.innerHTML = '';
   if (!calcParamNames.length) return;
   const title = document.createElement('div');
@@ -3470,6 +3504,7 @@ function calcRenderSliders() {
     rng.title = name + ': -5 to 5';
     rng.addEventListener('input', () => {
       calcStopAnim(name);
+      calcHideTip(); // a moving parameter invalidates every open (x, y) tip
       calcSetParam(name, parseFloat(rng.value), { noSync: true });
       out.textContent = parseFloat(rng.value).toFixed(1);
     });
@@ -3524,39 +3559,114 @@ function calcImplicitBranches(lhsSrc, rhsSrc, cache) {
     if (cache) { cache.lhs = lhsSrc; cache.rhs = rhsSrc; cache.f = f; }
   }
 
-  // The relation's scale is unknown before evaluation, so search a wide y-range
-  // once per x. STEPS controls how many branches can be separated.
-  const Y_MIN = -100, Y_MAX = 100, STEPS = 800;
+  // Analytic y-solve with a fixed scan as fallback. Probing f(x, y) at three
+  // y values fits the local behaviour in y to a quadratic a*y^2 + b*y + c;
+  // when a 4th probe point confirms the fit, the roots are computed exactly
+  // (linear or quadratic formula). This solves conics analytically: a circle
+  // gives +-sqrt(r^2 - x^2) directly, so tangent points like x = +-r produce
+  // exactly one root instead of the phantom neighbour a sampling scan invents,
+  // and 800 columns stay far under a frame budget. A Newton polish afterwards
+  // absorbs the rounding of compiled arithmetic. Relations that are not
+  // quadratic in y fall back to a coarse grid with bisection.
 
-  return function (x) {
+  function evalOrNaN(x, y) { try { return f(x, y); } catch (e) { return NaN; } }
+
+  function bisect(x, lo, hi, vlo) {
+    for (let k = 0; k < 50; k++) {
+      const mid = (lo + hi) / 2;
+      const vm = evalOrNaN(x, mid);
+      if (!isFinite(vm)) break;
+      if ((vlo < 0) !== (vm < 0)) hi = mid; else { lo = mid; vlo = vm; }
+    }
+    return (lo + hi) / 2;
+  }
+
+  function findRoots(x) {
     const roots = [];
-    let prevY = Y_MIN;
-    let prevV;
-    try { prevV = f(x, prevY); } catch (e) { return null; }
-    for (let i = 1; i <= STEPS; i++) {
-      const y = Y_MIN + (Y_MAX - Y_MIN) * i / STEPS;
-      let v;
-      try { v = f(x, y); } catch (e) { return null; }
-      if (!isFinite(prevV) || !isFinite(v)) { prevY = y; prevV = v; continue; }
-      if (prevV === 0) { roots.push(prevY); }
-      else if ((prevV < 0) !== (v < 0)) {
-        // Bisect the sign change to pin the root down.
-        let lo = prevY, hi = y, vlo = prevV;
-        for (let k = 0; k < 50; k++) {
-          const mid = (lo + hi) / 2;
-          let vm;
-          try { vm = f(x, mid); } catch (e) { vm = NaN; }
-          if (!isFinite(vm)) break;
-          if ((vlo < 0) !== (vm < 0)) hi = mid; else { lo = mid; vlo = vm; }
+    const pushUnique = (y) => {
+      for (let i = 0; i < roots.length; i++) if (Math.abs(roots[i] - y) < 1e-6) return;
+      roots.push(y);
+    };
+
+    // 1) Fit f(x, y) ~ a*y^2 + b*y + c using probes at y = -1, 0, 1.
+    const f0 = evalOrNaN(x, 0), f1 = evalOrNaN(x, 1), fm1 = evalOrNaN(x, -1);
+    let solved = false;
+    if (isFinite(f0) && isFinite(f1) && isFinite(fm1)) {
+      const A = (f1 + fm1) / 2 - f0;
+      const B = (f1 - fm1) / 2;
+      const Cc = f0;
+      // Confirm with a 4th probe (y = 2) before trusting the fit. Tolerances
+      // are relative to the coefficients plus |f(0)| so the near-vertical case
+      // (huge A at x = +-r for a circle) does not reject a genuinely exact fit.
+      const f2 = evalOrNaN(x, 2);
+      if (isFinite(f2)) {
+        const coefs = Math.max(1e-12, Math.abs(A), Math.abs(B), Math.abs(Cc));
+        if (Math.abs(f2 - (4 * A + 2 * B + Cc)) <= 1e-9 * (coefs + Math.abs(f2))) {
+          const solve = (a2, a1, a0) => {
+            if (Math.abs(a2) > 1e-12) {
+              const disc = a1 * a1 - 4 * a2 * a0;
+              if (disc < 0) return [];
+              const sq = Math.sqrt(disc);
+              // Numerically stable form so the tangent case (disc ~ 0) is exact.
+              const q = -(a1 + (a1 >= 0 ? sq : -sq)) / 2;
+              const r1 = q / a2;
+              const r2 = (Math.abs(q) > 0) ? a0 / q : -a1 / (2 * a2);
+              return r1 === r2 ? [r1] : [r1, r2];
+            }
+            if (Math.abs(a1) > 1e-12) return [-a0 / a1];
+            return Math.abs(a0) <= 1e-12 ? [0] : [];
+          };
+          const cand = solve(A, B, Cc);
+          // Newton polish each exact root against the real f (the compiled
+          // arithmetic rounds), then fall back to the exact value if f is not
+          // available nearby.
+          cand.forEach((y0) => {
+            let y = y0;
+            for (let k = 0; k < 6; k++) {
+              const v = evalOrNaN(x, y);
+              if (!isFinite(v)) break;
+              if (v === 0) break;
+              const vp = evalOrNaN(x, y + 1e-6);
+              const vm = evalOrNaN(x, y - 1e-6);
+              if (!isFinite(vp) || !isFinite(vm)) break;
+              const dv = (vp - vm) / 2e-6;
+              if (!isFinite(dv) || dv === 0) break;
+              const yn = y - v / dv;
+              if (!isFinite(yn)) break;
+              if (Math.abs(yn - y0) > 1) break; // polish ran away; keep exact value
+              y = yn;
+            }
+            pushUnique(y);
+          });
+          solved = true;
         }
-        roots.push((lo + hi) / 2);
       }
-      prevY = y; prevV = v;
+    }
+
+    // 2) Fallback: coarse grid over a wide y-window with bisection refinement.
+    if (!solved) {
+      const Y_MIN = -1e4, Y_MAX = 1e4, COARSE = 400;
+      let prevY = Y_MIN;
+      let prevV = evalOrNaN(x, prevY);
+      for (let i = 1; i <= COARSE; i++) {
+        const y = Y_MIN + (Y_MAX - Y_MIN) * i / COARSE;
+        const v = evalOrNaN(x, y);
+        if (isFinite(prevV) && isFinite(v)) {
+          if (prevV === 0) pushUnique(prevY);
+          else if ((prevV < 0) !== (v < 0)) pushUnique(bisect(x, prevY, y, prevV));
+        }
+        prevY = y; prevV = v;
+      }
     }
     if (!roots.length) return null;
-    roots.sort((a, b) => a - b);
-    // A tangent point (x = +/-r on a circle) makes the bisection land exactly on a
-    // grid line, where the exact-zero check above re-pushes the same value. Keep one.
+    roots.sort((u, w) => u - w);
+    return roots;
+  }
+
+  return function (x) {
+    const roots = findRoots(x);
+    if (!roots) return null;
+    // Guard against near-duplicates from adjacent bracket refinements.
     const unique = [];
     roots.forEach((y) => {
       if (!unique.length || Math.abs(y - unique[unique.length - 1]) > 1e-9) unique.push(y);
@@ -3567,12 +3677,20 @@ function calcImplicitBranches(lhsSrc, rhsSrc, cache) {
 
 // Register any slider parameters an expression introduces, defaulting new names to 1.
 function calcRegisterParams(names) {
+  const before = calcParamNames.slice().sort().join(',');
   names.forEach((n) => {
     if (calcParamNames.indexOf(n) < 0) calcParamNames.push(n);
     if (typeof CALC_PARAM_VALUES[n] !== 'number') CALC_PARAM_VALUES[n] = 1;
   });
   calcParamNames.sort();
-  calcCurrentParams = Object.assign({}, CALC_PARAM_VALUES);
+  // The compiled closures read calcCurrentParams at call time, so mutating it
+  // in place keeps them live without disturbing any snapshot in flight.
+  Object.keys(calcCurrentParams).forEach((k) => { delete calcCurrentParams[k]; });
+  calcParamNames.forEach((n) => { calcCurrentParams[n] = CALC_PARAM_VALUES[n]; });
+  // Changing the registered set is the signal to refresh the slider panel:
+  // typing in an expression must make sliders appear/disappear live.
+  const after = calcParamNames.join(',');
+  if (before !== after && typeof document !== 'undefined' && $('calcSliders')) calcRenderSliders();
 }
 
 // Compile one item's expression; sets item.kind / item.fn / item.err.
@@ -3589,42 +3707,141 @@ function calcUpdateItem(item) {
     return;
   }
 
-  // --- Vertical line: "x = 3". ---
-  const vert = /^x\s*=\s*(-?\d+(?:\.\d+)?)$/i.exec(src);
-  if (vert) {
-    item.kind = 'vertical';
-    item.xv = Number(vert[1]);
-    item.fn = null;
-    item.err = '';
-    return;
+  // --- Vertical line: "x = 3", "x = pi", "x = a", "x^2 = 4". ---
+  // Two shapes qualify: "x = <expr>" and "<lhs with x> = <expr>" with no y
+  // anywhere (e.g. "x^2 = 4"). Both are solved as rhs - lhs = 0 and drawn as
+  // one line per root (item.xvs), so "x^2 = 4" gives lines at -2 and 2.
+  // Slider letters are read live by the compiled closure, so moving a slider
+  // moves the line.
+  // The general form only applies to polynomial equations (e.g. "x^2 = 4");
+  // transcendental ones like "sin(x) = 0.5" have infinitely many solutions and
+  // stay plain expressions, so the left side is restricted to a polynomial's
+  // token shapes: numbers, x, powers, and the operators that join them.
+  let vertLhs = null, vertRhs = null;
+  {
+    const m1 = /^x\s*=\s*([^=<>]+)$/i.exec(src);
+    if (m1) { vertRhs = m1[1]; }
+    else {
+      const m2 = /^([^=<>]+?)\s*=\s*([^=<>]+)$/.exec(src);
+      if (m2 && /^[\d\sx^+\-*/().,]+$/.test(m2[1])) {
+        let hasX = false;
+        try {
+          calcTokenize(m2[1]).forEach((tk) => { if (tk.t === 'name' && tk.v === 'x') hasX = true; });
+        } catch (e) { hasX = false; }
+        if (hasX) { vertLhs = m2[1]; vertRhs = m2[2]; }
+      }
+    }
+  }
+  if (vertRhs !== null) {
+    try {
+      const vertSrc = vertLhs !== null
+        ? '(' + vertRhs + ') - (' + vertLhs + ')'
+        : vertRhs + ' - x';
+      const pnames = calcFreeParams(vertSrc, { skipY: true });
+      item.pnames = pnames;
+      calcRegisterParams(pnames);
+      const f = calcCompile(vertSrc, calcParamNames);
+      // Scan a wide window for sign changes of f(x); each one is a root.
+      const roots = [];
+      const SCAN_MIN = -100, SCAN_MAX = 100, SCAN_STEPS = 800;
+      let prevV = null;
+      let prevX = null;
+      for (let i = 0; i <= SCAN_STEPS; i++) {
+        const x = SCAN_MIN + (SCAN_MAX - SCAN_MIN) * i / SCAN_STEPS;
+        let v;
+        try { v = f(x); } catch (e) { v = NaN; }
+        if (!isFinite(v)) { prevV = null; continue; }
+        if (prevV !== null) {
+          if (prevV === 0) { roots.push(prevX); }
+          else if ((prevV < 0) !== (v < 0)) {
+            let lo = prevX, hi = x, vlo = prevV;
+            for (let k = 0; k < 50; k++) {
+              const mid = (lo + hi) / 2;
+              let vm;
+              try { vm = f(mid); } catch (e) { vm = NaN; }
+              if (!isFinite(vm)) break;
+              if ((vlo < 0) !== (vm < 0)) hi = mid; else { lo = mid; vlo = vm; }
+            }
+            roots.push((lo + hi) / 2);
+          }
+        }
+        prevV = v; prevX = x;
+      }
+      // Deduplicate near-identical roots (tangent cases).
+      roots.sort((a, b) => a - b);
+      const uniq = [];
+      roots.forEach((r) => {
+        if (!uniq.length || Math.abs(r - uniq[uniq.length - 1]) > 1e-6) uniq.push(r);
+      });
+      if (uniq.length) {
+        item.kind = 'vertical';
+        item.xvs = uniq;
+        item.xv = uniq[0]; // fallback for older saved items without xvs
+        item.fn = null;
+        item.err = '';
+        return;
+      }
+    } catch (e) { /* fall through: not a vertical line */ }
   }
 
-  // --- Point: "(2, 3)". ---
-  const pt = /^\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)$/.exec(src);
+  // --- Point: "(2, 3)", "(a, 2)". ---
+  // Coordinates may be expressions with slider letters; the compiled closures
+  // read the live parameter values, so a slider move moves the point.
+  const pt = /^\(\s*([^(),]+?)\s*,\s*([^(),]+?)\s*\)$/.exec(src);
   if (pt) {
-    item.kind = 'point';
-    item.pxv = Number(pt[1]);
-    item.pyv = Number(pt[2]);
-    item.fn = null;
-    item.err = '';
-    return;
-  }
-
-  // --- Implicit curve: both x and y appear, e.g. "x^2 + y^2 = 9". ---
-  // "y = 2x + 1" also lands here, harmlessly: y appears only on the left, so the
-  // relation is linear in y and the solver finds exactly one root (the line itself).
-  const rel = CALC_RELATION.exec(src);
-  if (rel) {
-    if (!item.relCache) item.relCache = {};
-    const branches = calcImplicitBranches(rel[1], rel[3], item.relCache);
-    if (branches) {
-      item.kind = 'curve';
-      item.pnames = calcFreeParams(src, { skipY: true });
-      calcRegisterParams(item.pnames);
-      item.branches = branches;
+    try {
+      const pnames = calcFreeParams(pt[1] + ',' + pt[2], { skipY: true });
+      item.pnames = pnames;
+      calcRegisterParams(pnames);
+      const fx = calcCompile(pt[1], calcParamNames);
+      const fy = calcCompile(pt[2], calcParamNames);
+      const cxf = fx(0), cyf = fy(0);
+      if (!isFinite(cxf) || !isFinite(cyf)) throw new Error('bad point');
+      item.kind = 'point';
+      item.pxf = fx;
+      item.pyf = fy;
+      item.pxv = cxf;
+      item.pyv = cyf;
       item.fn = null;
       item.err = '';
       return;
+    } catch (e) { /* fall through: not a point */ }
+  }
+
+  // --- Relation with "=": solve for y branches, e.g. "x^2 + y^2 = 9". ---
+  item.expr2 = null;
+  const rel = CALC_RELATION.exec(src);
+  if (rel) {
+    const lhsToks = calcTokenize(rel[1]);
+    const rhsToks = calcTokenize(rel[3]);
+    const lhsHasY = lhsToks.some((tk) => tk.t === 'name' && tk.v === 'y');
+    const rhsHasY = rhsToks.some((tk) => tk.t === 'name' && tk.v === 'y');
+    // "y = <expr>" where the right side has no y is just a function of x:
+    // strip the prefix and fall through to the plain-fn path, so "y = x^2 - 4"
+    // plots and reports feature points exactly like "x^2 - 4". Any other
+    // relation that mentions y (a circle, ellipse, ...) is solved for branches.
+    // The y-side test is a token comparison, not a text prefix.
+    const lhsIsY = lhsToks.length === 1 && lhsToks[0].t === 'name' && lhsToks[0].v === 'y';
+    if (lhsIsY && !rhsHasY) {
+      item.expr2 = src.replace(/^\s*y\s*=\s*/i, '');
+    } else if (lhsHasY || rhsHasY) {
+      // Register slider parameters BEFORE building the branches: the branch
+      // compiler reads calcParamNames, so "(x-a)^2 + y^2 = 4" would otherwise
+      // fail to compile with an unknown name.
+      const relParams = calcFreeParams(src, { skipY: true });
+      item.pnames = relParams;
+      calcRegisterParams(relParams);
+      if (!item.relCache) item.relCache = {};
+      const branches = calcImplicitBranches(rel[1], rel[3], item.relCache);
+      if (branches) {
+        item.kind = 'curve';
+        item.branches = branches;
+        item.fn = null;
+        item.err = '';
+        return;
+      }
+      // No real branches for this relation: fall through. The plain path
+      // rejects a leftover y with a clear message.
     }
   }
 
@@ -3633,7 +3850,8 @@ function calcUpdateItem(item) {
   // slider row for a letter that cannot affect the graph would be a phantom.
   // Relations handled above may still use y; a plain expression containing y is
   // rejected with a clear message instead.
-  const plainParams = calcFreeParams(src);
+  const plainSrc = item.expr2 || src;
+  const plainParams = calcFreeParams(plainSrc);
   if (plainParams.indexOf('y') >= 0) {
     item.pnames = plainParams.filter((n) => n !== 'y');
     calcRegisterParams(item.pnames);
@@ -3644,7 +3862,7 @@ function calcUpdateItem(item) {
   item.pnames = plainParams;
   calcRegisterParams(item.pnames);
   try {
-    item.fn = calcCompile(src, calcParamNames);
+    item.fn = calcCompile(plainSrc, calcParamNames);
     item.err = '';
   } catch (err) {
     item.fn = null;
@@ -3660,7 +3878,8 @@ function calcMakeItem(expr, visible, colorIndex) {
     kind: 'fn',
     pnames: [],
     fn: null,
-    err: ''
+    err: '',
+    expr2: null
   };
   calcUpdateItem(item);
   return item;
@@ -3676,6 +3895,9 @@ function calcNextColor() {
 function calcResetView() {
   calcView = Object.assign({}, CALC_HOME);
   calcHover = null;
+  // Every reset route (button, keyboard '0', double-click) goes through here,
+  // and a view change must dismiss the open (x, y) tip.
+  calcHideTip();
 }
 
 function calcChanged() {
@@ -3761,6 +3983,15 @@ function calcFindFeatures(win) {
     return (lo + hi) / 2;
   };
 
+  // A bisection result only counts as a root/intersection when the function
+  // value there is actually ~0. Asymptotes (1/x at x=0) and jumps (floor(x))
+  // fake sign changes; bisect can then land on a point where |g| is huge.
+  const rootOk = (g, r) => {
+    let v;
+    try { v = g(r); } catch (e) { return false; }
+    return isFinite(v) && Math.abs(v) <= 1e-7;
+  };
+
   // Golden-section minimum of -h over [a, b]; h is assumed unimodal here.
   const refineMin = (h, a, b) => {
     const phi = (Math.sqrt(5) - 1) / 2;
@@ -3794,8 +4025,11 @@ function calcFindFeatures(win) {
       // Root: sign change -> bisect.
       if ((p0.y < 0) !== (p1.y < 0)) {
         const rx = bisect(f, p0.x, p1.x);
-        const p = { x: rx, y: 0, type: 'intercept', color: item.color };
-        if (inWindow(p) && dedupe(p)) out.push(p);
+        if (rootOk(f, rx)) {
+          const p = { x: rx, y: 0, type: 'intercept', color: item.color };
+          p.owner = item;
+          if (inWindow(p) && dedupe(p)) out.push(p);
+        }
       }
       // Extremum: the middle sample beats both neighbours; then refine the x with a
       // golden-section search so the reported value is not grid-quantised.
@@ -3814,6 +4048,7 @@ function calcFindFeatures(win) {
             const span = Math.max(Math.abs(pm.y), Math.abs(p0.y), Math.abs(p1.y));
             if (isFinite(ry) && Math.abs(ry - p0.y) <= span + 1e-9) {
               const p = { x: rx, y: ry, type: isMax ? 'max' : 'min', color: item.color };
+              p.owner = item;
               if (inWindow(p) && dedupe(p)) out.push(p);
             }
           }
@@ -3827,6 +4062,7 @@ function calcFindFeatures(win) {
       try { y0 = f(0); } catch (e) { y0 = NaN; }
       if (isFinite(y0)) {
         const p = { x: 0, y: y0, type: 'intercept', color: item.color };
+        p.owner = item;
         if (inWindow(p) && dedupe(p)) out.push(p);
       }
     }
@@ -3865,8 +4101,9 @@ function calcFindFeatures(win) {
           const rx = bisect(d, prevX, x);
           let ry;
           try { ry = fa(rx); } catch (e) { ry = NaN; }
-          if (isFinite(ry)) {
+          if (isFinite(ry) && rootOk(d, rx)) {
             const p = { x: rx, y: ry, type: 'intersect', color: fns[a].color || '#111111' };
+            p.owner = fns[a].item;
             if (inWindow(p) && dedupe(p)) out.push(p);
           }
         }
@@ -3899,15 +4136,17 @@ function calcFindFeatures(win) {
         try { u = fa(x); } catch (e) { u = NaN; }
         const cur = diffAt(x, u);
         if (isFinite(prev) && (prev < 0) !== (cur < 0) && Math.abs(cur - prev) <= jumpLimit) {
-          const rx = bisect((t) => {
+          const gf = (t) => {
             let uu;
             try { uu = fa(t); } catch (e) { uu = NaN; }
             return diffAt(t, uu);
-          }, prevX, x);
+          };
+          const rx = bisect(gf, prevX, x);
           let ry;
           try { ry = fa(rx); } catch (e) { ry = NaN; }
-          if (isFinite(ry)) {
+          if (isFinite(ry) && rootOk(gf, rx)) {
             const p = { x: rx, y: ry, type: 'intersect', color: fns[a].color || '#111111' };
+            p.owner = fns[a].item;
             if (inWindow(p) && dedupe(p)) out.push(p);
           }
         }
@@ -3998,13 +4237,23 @@ function drawCalcGraph() {
     if (item.kind === 'vertical') {
       ctx.strokeStyle = item.color;
       ctx.lineWidth = 2.5;
-      ctx.beginPath();
-      ctx.moveTo(px(item.xv), 0);
-      ctx.lineTo(px(item.xv), cssH);
-      ctx.stroke();
+      // "x^2 = 4" style equations can have several solutions; draw them all.
+      const xlines = item.xvs || [item.xv];
+      xlines.forEach((xv) => {
+        ctx.beginPath();
+        ctx.moveTo(px(xv), 0);
+        ctx.lineTo(px(xv), cssH);
+        ctx.stroke();
+      });
     } else if (item.kind === 'point') {
+      // Coordinates with slider letters are re-evaluated each frame so moving
+      // a slider moves the point; constant points keep the cached values.
+      let cx = item.pxv, cy = item.pyv;
+      if (item.pnames && item.pnames.length) {
+        try { cx = item.pxf(0); cy = item.pyf(0); } catch (e) { /* keep last */ }
+      }
       ctx.beginPath();
-      ctx.arc(px(item.pxv), py(item.pyv), 5, 0, Math.PI * 2);
+      ctx.arc(px(cx), py(cy), 5, 0, Math.PI * 2);
       ctx.fillStyle = item.color;
       ctx.fill();
       ctx.strokeStyle = '#ffffff';
@@ -4027,24 +4276,50 @@ function drawCalcGraph() {
       ctx.strokeStyle = item.color;
       ctx.lineWidth = 2.5;
       ctx.lineJoin = 'round';
-      // Roots come back sorted by y, so index 0 is always the lowest branch at that
-      // x. Collecting by index keeps the halves of a circle in separate paths.
-      const tracks = [];
-      for (let i = 0; i <= N; i++) {
-        const x = xMin + spanX * i / N;
-        let roots;
-        try { roots = item.branches(x); } catch (e) { roots = null; }
-        if (!roots || !roots.length) continue;
-        for (let b = 0; b < roots.length; b++) {
-          if (!tracks[b]) tracks[b] = [];
-          tracks[b].push({ x: x, y: roots[b].y });
+      // Solve for y across the window, then stitch points into continuous tracks by
+      // nearest-neighbour: index-based tracks break where a branch count changes
+      // (e.g. a circle's two halves meeting at the left/right edge). Caching the
+      // per-column y values keeps redraws cheap while the view and sliders are
+      // unchanged, so curve animation stays smooth.
+      const viewKey = xMin + ',' + xMax + ',' + N;
+      const paramKey = (item.pnames || []).map((n) => n + '=' + calcCurrentParams[n]).join(',');
+      const cache = item.trackCache;
+      let ysList;
+      if (cache && cache.src === item.expr && cache.view === viewKey && cache.params === paramKey) {
+        ysList = cache.ysList;
+      } else {
+        ysList = [];
+        for (let i = 0; i <= N; i++) {
+          const x = xMin + spanX * i / N;
+          let roots;
+          try { roots = item.branches(x); } catch (e) { roots = null; }
+          ysList.push(roots ? roots.map((r) => r.y) : null);
         }
+        item.trackCache = { src: item.expr, view: viewKey, params: paramKey, ysList: ysList };
+      }
+      const tracks = [];
+      const tol = spanY;
+      for (let i = 0; i < ysList.length; i++) {
+        const ys = ysList[i];
+        if (!ys || !ys.length) continue;
+        const x = xMin + spanX * i / N;
+        ys.forEach((y) => {
+          let best = null, bestD = Infinity;
+          for (let t = 0; t < tracks.length; t++) {
+            const tr = tracks[t];
+            if (tr.endI !== i - 1) continue;
+            const d = Math.abs(tr.ys[tr.ys.length - 1] - y);
+            if (d < bestD) { bestD = d; best = tr; }
+          }
+          if (best && bestD <= tol) { best.ys.push(y); best.xs.push(x); best.endI = i; }
+          else { tracks.push({ xs: [x], ys: [y], endI: i }); }
+        });
       }
       tracks.forEach((track) => {
-        if (!track || track.length < 2) return;
+        if (track.ys.length < 2) return;
         ctx.beginPath();
-        ctx.moveTo(px(track[0].x), py(track[0].y));
-        for (let i = 1; i < track.length; i++) ctx.lineTo(px(track[i].x), py(track[i].y));
+        ctx.moveTo(px(track.xs[0]), py(track.ys[0]));
+        for (let k = 1; k < track.ys.length; k++) ctx.lineTo(px(track.xs[k]), py(track.ys[k]));
         ctx.stroke();
       });
       return;
@@ -4086,7 +4361,7 @@ function drawCalcGraph() {
       ctx.strokeStyle = '#ffffff';
       ctx.lineWidth = 1.5;
       ctx.stroke();
-      calcFeatures.push({ x: p.x, y: p.y, type: p.type, sx: X, sy: Y });
+      calcFeatures.push({ x: p.x, y: p.y, type: p.type, sx: X, sy: Y, owner: p.owner || null });
     });
   } catch (e) { calcFeatures = []; }
 
@@ -4184,6 +4459,8 @@ function calcRenderList() {
         if (errEl) { errEl.remove(); errEl = null; }
       }
       calcSaveList();
+      calcRenderSliders();
+      calcHideTipIfChanged(item);
       drawCalcGraph();
     };
     input.addEventListener('input', applyExpr);
@@ -4228,6 +4505,7 @@ function calcAddItem(expr) {
 
 function calcRemoveItem(idx) {
   calcItems.splice(idx, 1);
+  calcHideTip(); // the deleted row owned any open (x, y) tip
   calcSaveList();
   calcRenderList();
   drawCalcGraph();
@@ -4308,14 +4586,27 @@ function calcPlaceTip() {
   tip.style.top = (canvas.offsetTop + calcTip.py) + 'px';
 }
 
-function calcShowTip(sx, sy, p) {
+function calcShowTip(sx, sy, p, item) {
   const tip = $('calcPointTip');
   if (!tip) return;
   const r2 = (v) => Math.round(v * 100) / 100;
   tip.textContent = '(' + r2(p.x) + ', ' + r2(p.y) + ')';
   tip.hidden = false;
-  calcTip = { px: sx, py: sy };
+  // Remember which curve the tip belongs to so edits, slider moves and
+  // deletions can dismiss it (calcHideTipIfChanged).
+  calcTip = {
+    px: sx, py: sy,
+    expr: item ? item.expr : null,
+    pv: item ? JSON.stringify(item.pnames || []) : null,
+  };
   calcPlaceTip();
+}
+
+// Hide the open tooltip when its owning curve changed underneath it.
+function calcHideTipIfChanged(item) {
+  if (!calcTip || calcTip.expr === null) return;
+  if (!item || item.expr !== calcTip.expr ||
+      JSON.stringify(item.pnames || []) !== calcTip.pv) calcHideTip();
 }
 
 function calcHideTip() {
@@ -4362,6 +4653,7 @@ function attachCalcInteraction() {
     e.preventDefault();
     calcDrag = { startX: e.clientX, startY: e.clientY, view: Object.assign({}, calcView) };
     calcDragMoved = false;
+    calcHideTip(); // panning moves the point, so the open tip goes stale
     canvas.style.cursor = 'grabbing';
   });
 
@@ -4380,7 +4672,7 @@ function attachCalcInteraction() {
       if (d < bestD) { bestD = d; best = p; }
     });
     if (best) {
-      calcShowTip(best.sx, best.sy, best);
+      calcShowTip(best.sx, best.sy, best, best.owner || null);
     } else {
       calcHideTip();
     }
@@ -4389,6 +4681,7 @@ function attachCalcInteraction() {
   canvas.addEventListener('wheel', (e) => {
     if (!calcView) return;
     e.preventDefault();
+    calcHideTip(); // zooming moves the point, so the open tip goes stale
     calcZoomAround(calcWorldFromEvent(canvas, e), e.deltaY > 0 ? 1.15 : 1 / 1.15);
   }, { passive: false });
 
@@ -4407,6 +4700,7 @@ function attachCalcInteraction() {
     if (e.touches.length === 1) {
       const t = e.touches[0];
       calcTouch = { mode: 'pan', startX: t.clientX, startY: t.clientY, view: Object.assign({}, calcView) };
+      calcHideTip();
     } else if (e.touches.length === 2) {
       const a = e.touches[0], b = e.touches[1];
       const mid = { clientX: (a.clientX + b.clientX) / 2, clientY: (a.clientY + b.clientY) / 2 };

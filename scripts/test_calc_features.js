@@ -99,5 +99,25 @@ const x2 = (-4 - Math.sqrt(56)) / 4, y2 = x2 + 2;
 ok('intersection (' + x1.toFixed(4) + ', ' + y1.toFixed(4) + ')', find(cInters, x1, y1), JSON.stringify(cInters));
 ok('intersection (' + x2.toFixed(4) + ', ' + y2.toFixed(4) + ')', find(cInters, x2, y2), JSON.stringify(cInters));
 
+console.log('--- floor(x) + 0.5: no fake x-intercept at jumps ---');
+M.calcItems.length = 0;
+M.calcItems.push(M.calcMakeItem('floor(x) + 0.5', true, 0));
+feats = M.calcFindFeatures(WIN);
+// The genuine y-intercept (0, 0.5) stays; the jump must not fake any x-axis root.
+ok('no x-axis intercept from floor jumps', !feats.some((p) => p.type === 'intercept' && Math.abs(p.y) < 1e-9), JSON.stringify(feats.filter((p) => p.type === 'intercept')));
+
+console.log('--- 1/x zoomed way out: still no dot at x=0 ---');
+M.calcItems.length = 0;
+M.calcItems.push(M.calcMakeItem('1/x', true, 0));
+feats = M.calcFindFeatures({ x_min: -1000, x_max: 1000, y_min: -800, y_max: 800 });
+ok('no feature near x=0 at wide zoom', !feats.some((p) => Math.abs(p.x) < 1), JSON.stringify(feats.filter((p) => Math.abs(p.x) < 1)));
+
+console.log('--- 1/x vs x^2 zoomed out: no fake intersection at 0 ---');
+M.calcItems.length = 0;
+M.calcItems.push(M.calcMakeItem('1/x', true, 0));
+M.calcItems.push(M.calcMakeItem('x^2', true, 1));
+feats = M.calcFindFeatures({ x_min: -1000, x_max: 1000, y_min: -800, y_max: 800 });
+ok('no intersection near x=0 at wide zoom', !feats.some((p) => p.type === 'intersect' && Math.abs(p.x) < 1), JSON.stringify(feats.filter((p) => p.type === 'intersect' && Math.abs(p.x) < 1)));
+
 if (fails) { console.log(fails + ' test(s) failed.'); process.exit(1); }
 console.log('All feature tests passed.');

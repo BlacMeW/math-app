@@ -42,6 +42,8 @@ function throws(label, expr) {
 console.log('--- A: comma handling ---');
 val('min(x,2) at x=5 is 2', 'min(x,2)', 5, 2);
 val('max(x,2) at x=5 is 5', 'max(x,2)', 5, 5);
+val('2min(x,3) at x=5 is 6 (implicit multiply)', '2min(x,3)', 5, 6);
+val('2max(x,3) at x=5 is 10', '2max(x,3)', 5, 10);
 throws('x,2 is an error', 'x,2');
 throws('min(x) is an error', 'min(x)');
 
