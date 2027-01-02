@@ -17,7 +17,7 @@ return {
   geoObjects: function () { return geoObjects; },
   setObjects: function (arr) { geoObjects = arr; },
   geoClick: geoClick, geoMove: geoMove, geoDelete: geoDelete,
-  geoBodyNearest: geoBodyNearest,
+  geoBodyNearest: geoBodyNearest, geoSanitize: geoSanitize,
   geoUndo: geoUndo, geoRedo: geoRedo, geoMeasure: geoMeasure,
   geoNextLabel: geoNextLabel, geoReset: geoReset,
   undoDepth: function () { return geoUndoStack.length; },
@@ -173,7 +173,7 @@ M.geoClick('midpoint', 0, 0, 0.3);
 M.geoClick('midpoint', 4, 0, 0.3);
 const mid = shapes('midpoint')[0];
 ok('one midpoint created', shapes('midpoint').length === 1, JSON.stringify(M.geoObjects()));
-ok('midpoint stores ids only', Object.keys(mid).sort().join(',') === 'id,p,type', JSON.stringify(mid));
+ok('midpoint stores ids only', Object.keys(mid).sort().join(',') === 'id,label,p,type', JSON.stringify(mid));
 function midXY() {
   const m = shapes('midpoint')[0];
   const a = find('A'), b = find('B');
@@ -288,6 +288,60 @@ M.geoClick('circle', 5, 0, 0.3);
 const cirId = shapes('circle')[0].id;
 deleteBody(0, 5, 0.3);
 ok('clicking the circle rim deletes the circle', !M.geoObjects().some((o) => o.id === cirId), JSON.stringify(M.geoObjects().map((o) => o.type)));
+
+console.log('--- perp and parallel: point and line, clicked in either order ---');
+M.geoReset();
+M.geoClick('line', -3, -1, 0.3);               // A
+M.geoClick('line', 3, 1, 0.3);                 // B, line through them
+M.geoClick('perp', 1, 3, 0.3);                 // new point, off the line
+M.geoClick('perp', -1.5, -0.5, 0.3);           // on the line
+ok('perp made point-first', shapes('perp').length === 1, JSON.stringify(M.geoObjects().map((o) => o.type)));
+M.geoReset();
+M.geoClick('line', -3, -1, 0.3);
+M.geoClick('line', 3, 1, 0.3);
+M.geoClick('perp', -1.5, -0.5, 0.3);           // on the line first
+M.geoClick('perp', 1, 3, 0.3);                 // then the new point
+ok('perp made line-first', shapes('perp').length === 1, JSON.stringify(M.geoObjects().map((o) => o.type)));
+M.geoReset();
+M.geoClick('line', -3, -1, 0.3);
+M.geoClick('line', 3, 1, 0.3);
+M.geoClick('parallel', 1, 3, 0.3);
+M.geoClick('parallel', -1.5, -0.5, 0.3);
+ok('parallel made point-first', shapes('parallel').length === 1, JSON.stringify(M.geoObjects().map((o) => o.type)));
+M.geoReset();
+M.geoClick('line', -3, -1, 0.3);
+M.geoClick('line', 3, 1, 0.3);
+M.geoClick('parallel', -1.5, -0.5, 0.3);
+M.geoClick('parallel', 1, 3, 0.3);
+ok('parallel made line-first', shapes('parallel').length === 1, JSON.stringify(M.geoObjects().map((o) => o.type)));
+
+console.log('--- the body of a segment is hit between its endpoints ---');
+M.geoReset();
+M.geoClick('segment', -3, 0, 0.3);
+M.geoClick('segment', 3, 0, 0.3);
+const bodySeg = M.geoBodyNearest(1.5, 0, 0.3);
+ok('geoBodyNearest finds the segment', !!bodySeg && bodySeg.type === 'segment', JSON.stringify(bodySeg));
+
+console.log('--- geoSanitize keeps a 4-vertex polygon ---');
+M.geoReset();
+M.geoClick('polygon', 0, 0, 0.3);
+M.geoClick('polygon', 4, 0, 0.3);
+M.geoClick('polygon', 4, 3, 0.3);
+M.geoClick('polygon', 0, 3, 0.3);
+M.geoClick('polygon', 0, 0, 0.3);             // closes
+M.geoSanitize();
+ok('polygon survives geoSanitize', shapes('polygon').length === 1, JSON.stringify(M.geoObjects().map((o) => o.type)));
+
+console.log('--- a midpoint gets its own label, not a point\'s ---');
+M.geoReset();
+M.geoClick('point', 0, 0, 0.3);               // A
+M.geoClick('point', 4, 0, 0.3);               // B
+M.geoClick('midpoint', 0, 0, 0.3);
+M.geoClick('midpoint', 4, 0, 0.3);
+const m3 = shapes('midpoint')[0];
+const pointLabels = M.geoObjects().filter((o) => o.type === 'point').map((o) => o.label);
+ok('midpoint has a label', !!m3 && !!m3.label, JSON.stringify(m3));
+ok('midpoint label is not a point label', pointLabels.indexOf(m3.label) < 0, JSON.stringify(pointLabels) + ' vs ' + (m3 && m3.label));
 
 console.log(failures ? '\n' + failures + ' FAILURE(S)' : '\nAll geometry core tests passed.');
 process.exit(failures ? 1 : 0);

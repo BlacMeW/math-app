@@ -4977,6 +4977,7 @@ function geoIsLine(o) { return !!o && (o.type === 'line' || o.type === 'segment'
 // that needs coordinates goes through here, so figures attached to a midpoint
 // follow it when the parents move, while the midpoint itself stays derived.
 function geoPointXY(o) {
+  if (typeof o === 'number') o = geoFind(o);
   if (!o) return null;
   if (o.type === 'point') return { x: o.x, y: o.y };
   if (o.type === 'midpoint') {
@@ -5051,9 +5052,24 @@ function geoBodyNearest(x, y, tol) {
           if (d === null || e < d) d = e;
         });
       }
-    } else if (o.type === 'midpoint' || o.type === 'distance') {
-      const c = geoPointXY(o);           // the mark itself: its midpoint / label spot
+    } else if (o.type === 'midpoint') {
+      const c = geoPointXY(o);
       if (c) d = Math.hypot(c.x - x, c.y - y);
+    } else if (o.type === 'distance') {
+      const a = geoPointXY(o.p[0]), b = geoPointXY(o.p[1]);
+      if (a && b) {
+        const dx = b.x - a.x, dy = b.y - a.y, len2 = dx * dx + dy * dy;
+        const t = len2 ? Math.max(0, Math.min(1, ((x - a.x) * dx + (y - a.y) * dy) / len2)) : 0;
+        d = Math.hypot(a.x + t * dx - x, a.y + t * dy - y);
+      }
+    } else if (o.type === 'perp' || o.type === 'parallel') {
+      const c = geoPointXY(o.p[0]), line = geoFind(o.p[1]);
+      const a = line && geoPointXY(line.p[0]), b = line && geoPointXY(line.p[1]);
+      if (c && a && b) {
+        const lx = b.x - a.x, ly = b.y - a.y, len = Math.hypot(lx, ly);
+        const ux = o.type === 'perp' ? -ly : lx, uy = o.type === 'perp' ? lx : ly;
+        if (len) d = Math.abs((x - c.x) * uy - (y - c.y) * ux) / len;
+      }
     }
     if (d !== null && d <= bestD) { best = o; bestD = d; }
   });
@@ -5138,23 +5154,21 @@ function geoClick(tool, x, y, tol) {
     return { id: id, shape: null };
   }
   if (tool === 'perp' || tool === 'parallel') {
-    // First click: the point. Second click: must land on a segment or line.
-    const line = geoLineNearest(x, y, tol);
-    if (geoPending && (geoPending.type === 'perp' || geoPending.type === 'parallel')) {
-      geoPending = null;
-      if (!line) return null;                 // no line under the click: nothing happens
-      geoSnapshot();
-      const obj = { id: geoNextNumericId++, type: tool, p: [geoPending.id, line.id] };
-      geoObjects.push(obj);
-      return { id: obj.id, shape: obj };
-    }
-    if (!geoPending) {
-      if (!geoNearest(x, y, tol)) geoSnapshot();
-      const id = geoResolvePoint(tool, x, y, tol);
-      geoPending = { type: tool, id: id };
-      return { id: id, shape: null };
-    }
-    return null;
+    // One point and one line, clicked in either order.
+    const pt = geoNearest(x, y, tol);
+    const line = pt ? null : geoLineNearest(x, y, tol);
+    const pend = geoPending && geoPending.type === tool ? geoPending : { type: tool };
+    if (line) pend.line = line.id;
+    else if (pt) pend.id = pt.id;
+    else if (pend.id !== undefined) return null;  // missed the line: keep waiting
+    else { geoSnapshot(); pend.id = geoResolvePoint(tool, x, y, tol); }
+    geoPending = pend;
+    if (pend.id === undefined || pend.line === undefined) return { id: pend.id || pend.line, shape: null };
+    geoPending = null;
+    geoSnapshot();
+    const obj = { id: geoNextNumericId++, type: tool, p: [pend.id, pend.line] };
+    geoObjects.push(obj);
+    return { id: obj.id, shape: obj };
   }
   if (tool === 'angle') {
     // Three clicks: arm, vertex, arm (vertex in the middle of p).
@@ -5199,6 +5213,7 @@ function geoClick(tool, x, y, tol) {
   geoSnapshot();
   const id2 = geoResolvePoint(tool, x, y, tol);
   const obj = { id: geoNextNumericId++, type: tool, p: [first.id, id2] };
+  if (tool === 'midpoint') obj.label = geoNextLabel();
   geoObjects.push(obj);
   return { id: obj.id, shape: obj };
 }
@@ -5310,7 +5325,7 @@ function geoSanitize() {
     const kept = geoObjects.filter((o) => {
       if (o.type === 'point') return true;
       const ps = o.p;
-      if (GEO_PLEN[o.type] !== undefined && ps.length !== GEO_PLEN[o.type]) return false;
+      if (o.type !== 'polygon' && ps.length !== GEO_PLEN[o.type]) return false;
       if (o.type === 'polygon') return ps.length >= 3 && ps.every((p) => ids[p]);
       if (GEO_LINE_REF[o.type]) return ids[ps[0]] && geoIsLine(geoFind(ps[1]));
       return ps.every((p) => ids[p]);
@@ -5629,7 +5644,7 @@ function geoRenderList() {
     } else if (o.type === 'perp' || o.type === 'parallel') {
       const pt = geoFind(o.p[0]), line = geoFind(o.p[1]);
       if (!pt || !line) return '';
-      text = (o.type === 'perp' ? 'Perp ' : 'Parallel ') + pt.label + ' ⊥/∥ Line';
+      text = (o.type === 'perp' ? 'Perp ' : 'Parallel ') + pt.label + (o.type === 'perp' ? ' ⊥ ' : ' ∥ ') + geoFind(line.p[0]).label + geoFind(line.p[1]).label;
     } else {
       const a = geoFind(o.p[0]), b = geoFind(o.p[1]);
       if (!a || !b) return '';
@@ -5708,7 +5723,7 @@ function attachGeoInteraction() {
       const tol = GEO_SLOP / geoView.scale;
       const w = geoToXY(px, py);
       const hit = geoNearest(w.x, w.y, tol);
-      if (hit) { geoDrag.mode = 'point'; geoDrag.id = hit.id; }
+      if (hit && hit.type === 'point') { geoDrag.mode = 'point'; geoDrag.id = hit.id; }
       else geoDrag.mode = 'pan';
     }
   });
